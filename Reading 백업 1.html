@@ -1,0 +1,2070 @@
+<!DOCTYPE html>
+<html lang="ko"><head>
+<script data-gemini-client-app-runtime="true" data-bard-client-injected="true">(function() {
+  // Rate limit: cap messages per 1000ms window to avoid freezing parent window on infinite log loops
+  var MAX_MESSAGES_PER_SEC = 100;
+  var windowStart = Date.now();
+  var sentCount = 0;
+  function postToParent(msg) {
+    var now = Date.now();
+    if (now - windowStart >= 1000) {
+      windowStart = now;
+      sentCount = 0;
+    }
+    if (sentCount >= MAX_MESSAGES_PER_SEC) {
+      return;
+    }
+    sentCount++;
+    window.parent.postMessage(msg, '*');
+  }
+
+  // 1. Console & Error Interception
+  var originalConsoleLog = console.log;
+  var originalConsoleWarn = console.warn;
+  var originalConsoleError = console.error;
+
+  function stringifyArg(arg) {
+    if (arg instanceof Error) {
+      return arg.message || String(arg);
+    }
+    if (typeof arg === 'object' && arg !== null) {
+      try {
+        return JSON.stringify(arg);
+      } catch (e) {
+        return '[Circular Object]';
+      }
+    }
+    return String(arg);
+  }
+
+  function stringifyArgs(args) {
+    var parts = [];
+    for (var i = 0; i < args.length; i++) {
+      parts.push(stringifyArg(args[i]));
+    }
+    return parts.join(' ');
+  }
+
+  function getErrorDetails(err) {
+    if (err instanceof Error) {
+      return {
+        message: err.message || String(err),
+        name: err.name || 'Error',
+        stack: err.stack || null
+      };
+    }
+    try {
+      return {
+        message: typeof err === 'string' ? err : JSON.stringify(err),
+        name: 'UnknownErrorType',
+        stack: null
+      };
+    } catch (e) {
+      return {
+        message: String(err),
+        name: 'UnknownErrorType',
+        stack: null
+      };
+    }
+  }
+
+  console.log = function() {
+    var args = Array.prototype.slice.call(arguments);
+    var message = stringifyArgs(args);
+    postToParent({
+      type: 'log',
+      level: 'log',
+      message: message,
+      timestamp: Date.now()
+    });
+    if (originalConsoleLog) {
+      originalConsoleLog.apply(console, args);
+    }
+  };
+
+  console.warn = function() {
+    var args = Array.prototype.slice.call(arguments);
+    var message = stringifyArgs(args);
+    postToParent({
+      type: 'log',
+      level: 'warn',
+      message: message,
+      timestamp: Date.now()
+    });
+    if (originalConsoleWarn) {
+      originalConsoleWarn.apply(console, args);
+    }
+  };
+
+  console.error = function() {
+    var args = Array.prototype.slice.call(arguments);
+    var errArg = null;
+    for (var i = 0; i < args.length; i++) {
+      if (args[i] instanceof Error || (args[i] && typeof args[i] === 'object' && 'stack' in args[i])) {
+        errArg = args[i];
+        break;
+      }
+    }
+    var first = args[0];
+    var details = getErrorDetails(errArg || first);
+    var name = first instanceof Error ? getErrorDetails(first).name : 'ConsoleLoggedError';
+    var message = args.length > 1 ? stringifyArgs(args) : details.message;
+    postToParent({
+      type: 'error',
+      source: 'CONSOLE_ERROR',
+      message: message,
+      name: name,
+      stack: details.stack,
+      timestamp: Date.now()
+    });
+    if (originalConsoleError) {
+      originalConsoleError.apply(console, args);
+    }
+  };
+
+  window.addEventListener('error', function(event) {
+    var details = event.error ? getErrorDetails(event.error) : {
+      message: event.message || 'Script error',
+      name: 'GlobalError',
+      stack: null
+    };
+    postToParent({
+      type: 'error',
+      source: 'global',
+      message: details.message,
+      name: details.name,
+      stack: details.stack,
+      timestamp: Date.now()
+    });
+  });
+
+  window.addEventListener('unhandledrejection', function(event) {
+    var details = getErrorDetails(event.reason);
+    postToParent({
+      type: 'error',
+      source: 'unhandledrejection',
+      message: details.message || 'Unhandled Promise Rejection',
+      name: details.name || 'UnhandledRejection',
+      stack: details.stack,
+      timestamp: Date.now()
+    });
+  });
+
+  // 2. Prevent Scroll Chaining
+(function() {
+  if (window.__GEMINI_SCROLL_CHAINING_GUARD_INSTALLED__) {
+    return;
+  }
+  window.__GEMINI_SCROLL_CHAINING_GUARD_INSTALLED__ = true;
+
+  var SCROLL_KEYS = {
+    'ArrowUp': 1, 'ArrowDown': 1, 'ArrowLeft': 1, 'ArrowRight': 1,
+    ' ': 1, 'Spacebar': 1, 'PageUp': 1, 'PageDown': 1, 'Home': 1, 'End': 1
+  };
+  var HORIZONTAL_KEYS = { 'ArrowLeft': 1, 'ArrowRight': 1 };
+  var SPACE_KEYS = { ' ': 1, 'Spacebar': 1 };
+  var INTERACTIVE_SPACE_SELECTOR =
+    "button, a, summary, [role='button'], [role='checkbox'], [role='tab'], [role='switch'], [role='menuitem'], [role='option'], [role='radio'], [role='slider']";
+
+  function isTextEntryTarget(target) {
+    if (!target) return false;
+    var tagName = target.tagName;
+    return tagName === 'INPUT' || tagName === 'TEXTAREA' ||
+      tagName === 'SELECT' || target.isContentEditable === true;
+  }
+
+  function isInteractiveSpaceTarget(target) {
+    if (!target) return false;
+    var tagName = target.tagName;
+    if (tagName === 'BUTTON' || tagName === 'A' || tagName === 'SUMMARY') {
+      return true;
+    }
+    return typeof target.closest === 'function' && Boolean(target.closest(INTERACTIVE_SPACE_SELECTOR));
+  }
+
+  function canScroll(node, horizontal) {
+    var overflows = horizontal ? node.scrollWidth > node.clientWidth
+                               : node.scrollHeight > node.clientHeight;
+    if (!overflows) return false;
+    var style = window.getComputedStyle(node);
+    var overflow = horizontal ? style.overflowX : style.overflowY;
+    return overflow === 'auto' || overflow === 'scroll';
+  }
+
+  function hasScrollableAncestor(target, horizontal) {
+    var node = target;
+    while (node && node !== document.documentElement) {
+      if (canScroll(node, horizontal)) return true;
+      node = node.parentElement;
+    }
+    return false;
+  }
+
+  function rootCanScroll(horizontal) {
+    var scroller = document.scrollingElement || document.documentElement;
+    if (!scroller) return false;
+    return horizontal ? scroller.scrollWidth > window.innerWidth + 1
+                      : scroller.scrollHeight > window.innerHeight + 1;
+  }
+
+  window.addEventListener('keydown', function(event) {
+    if (!SCROLL_KEYS[event.key]) return;
+    if (event.defaultPrevented) return;
+    if (event.altKey || event.metaKey || event.ctrlKey) return;
+    if (isTextEntryTarget(event.target)) return;
+    if (SPACE_KEYS[event.key] && isInteractiveSpaceTarget(event.target)) return;
+
+    var horizontal = !!HORIZONTAL_KEYS[event.key];
+    if (rootCanScroll(horizontal)) return;
+    if (hasScrollableAncestor(event.target, horizontal)) return;
+
+    event.preventDefault();
+  }, { passive: false });
+})();
+})();</script>
+<script data-bard-client-injected="true">(function() {
+  if (typeof document === 'undefined' || typeof window === 'undefined') {
+    return;
+  }
+  var SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
+  var PROTOCOL_RELATIVE_RE = /^\/\/[^/\s\\]/;
+
+  function postBlocked(href) {
+    if (window.parent && window.parent !== window) {
+      window.parent.postMessage(
+        {
+          type: 'blockedRelativeNavigation',
+          href: typeof href === 'string' ? href.slice(0, 200) : ''
+        },
+        '*'
+      );
+    }
+  }
+
+  function parseHttpUrl(raw) {
+    try {
+      var parsed = new URL(raw);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        return parsed;
+      }
+    } catch (err) {}
+    return null;
+  }
+
+  // SafeContentFrame runs on protocol 'blob:' with origin 'https://<hash>.scf.usercontent.goog'
+  // (or on 'https:' under unsafeDocumentWrite), so compare origin regardless of loc.protocol.
+  function isSameSandboxOriginHttpUrl(parsed) {
+    var loc = window.location;
+    return Boolean(loc && loc.origin && loc.origin !== 'null' && parsed.origin === loc.origin);
+  }
+
+  function isSameDocumentHashUrl(parsed) {
+    var loc = window.location;
+    if (!loc || !parsed.hash) {
+      return false;
+    }
+    return (
+      parsed.protocol === loc.protocol &&
+      parsed.origin === loc.origin &&
+      parsed.pathname === loc.pathname &&
+      parsed.search === loc.search
+    );
+  }
+
+  // Action-less forms and href="" resolve to the current blob: URL (plus a query string for GET),
+  // which cannot be re-fetched and lands on an error page instead of reloading the preview.
+  function isCurrentBlobDocumentUrl(parsed) {
+    var loc = window.location;
+    if (!loc || loc.protocol !== 'blob:' || parsed.protocol !== 'blob:') {
+      return false;
+    }
+    var currentHref = typeof loc.href === 'string' ? loc.href : '';
+    return parsed.href.split(/[?#]/)[0] === currentHref.split(/[?#]/)[0];
+  }
+
+  function getExternalBaseUrl() {
+    var baseEl = document.querySelector('base[href]');
+    if (!baseEl) {
+      return null;
+    }
+    var rawBase = (baseEl.getAttribute('href') || '').trim();
+    if (!rawBase) {
+      return null;
+    }
+    var candidate = PROTOCOL_RELATIVE_RE.test(rawBase) ? 'https:' + rawBase : rawBase;
+    var parsed = parseHttpUrl(candidate);
+    if (!parsed || isSameSandboxOriginHttpUrl(parsed)) {
+      return null;
+    }
+    return parsed;
+  }
+
+  function getTargetElement(target) {
+    if (!target) {
+      return null;
+    }
+    return target.nodeType === 1 ? target : target.parentElement || null;
+  }
+
+  function isPrimaryUnmodifiedClick(event) {
+    return (
+      (typeof event.button !== 'number' || event.button === 0) &&
+      !event.metaKey &&
+      !event.ctrlKey &&
+      !event.shiftKey &&
+      !event.altKey
+    );
+  }
+
+  function openExternalUrl(url) {
+    if (typeof window.open === 'function') {
+      window.open(url, '_blank', 'noopener,noreferrer');
+    }
+  }
+
+  function handleExternalOrSameOriginHttp(event, rawHref, parsed, targetAttr, forceOpenInNewTab) {
+    if (isSameDocumentHashUrl(parsed)) {
+      return;
+    }
+    if (isSameSandboxOriginHttpUrl(parsed)) {
+      event.preventDefault();
+      postBlocked(rawHref);
+      return;
+    }
+    if ((forceOpenInNewTab || targetAttr !== '_blank') && isPrimaryUnmodifiedClick(event)) {
+      event.preventDefault();
+      openExternalUrl(parsed.href);
+    }
+  }
+
+  // Bubble phase on window so guest SPA routers and document click listeners that call
+  // event.preventDefault() run before this fallback intercepts the navigation.
+  window.addEventListener('click', function(event) {
+    if (event.defaultPrevented) {
+      return;
+    }
+    var element = getTargetElement(event.target);
+    if (!element || typeof element.closest !== 'function') {
+      return;
+    }
+    var anchor = element.closest('a[href], area[href]');
+    if (!anchor || anchor.hasAttribute('download')) {
+      return;
+    }
+    var rawHref = (anchor.getAttribute('href') || '').trim();
+    // Empty href="" is a cross-document navigation to the current document (or <base href>), so it
+    // falls through to the external-base / blocked handling below instead of returning early.
+    if (rawHref.charAt(0) === '#') {
+      return;
+    }
+    var targetAttr = (anchor.getAttribute('target') || '').trim().toLowerCase();
+    var isBlob = Boolean(window.location && window.location.protocol === 'blob:');
+
+    if (PROTOCOL_RELATIVE_RE.test(rawHref)) {
+      var protoUrl = parseHttpUrl('https:' + rawHref);
+      if (protoUrl) {
+        handleExternalOrSameOriginHttp(event, rawHref, protoUrl, targetAttr, isBlob);
+      }
+      return;
+    }
+
+    if (SCHEME_RE.test(rawHref)) {
+      var scheme = rawHref.slice(0, rawHref.indexOf(':') + 1).toLowerCase();
+      if (scheme === 'file:') {
+        event.preventDefault();
+        postBlocked(rawHref);
+        return;
+      }
+      if (scheme !== 'http:' && scheme !== 'https:') {
+        return;
+      }
+      var httpUrl = parseHttpUrl(rawHref);
+      if (httpUrl) {
+        handleExternalOrSameOriginHttp(event, rawHref, httpUrl, targetAttr, false);
+      }
+      return;
+    }
+
+    var externalBase = getExternalBaseUrl();
+    if (externalBase) {
+      try {
+        var resolvedExternal = new URL(rawHref, externalBase.href);
+        if (resolvedExternal.protocol === 'http:' || resolvedExternal.protocol === 'https:') {
+          if (targetAttr !== '_blank' && isPrimaryUnmodifiedClick(event)) {
+            event.preventDefault();
+            openExternalUrl(resolvedExternal.href);
+          }
+          return;
+        }
+      } catch (err) {}
+    }
+
+    event.preventDefault();
+    postBlocked(rawHref);
+  });
+
+  // Bubble-phase submit fallback so relative/same-origin/actionless <form> submissions are blocked
+  // on browsers without Navigation API and on target="_blank" forms while preserving SPA onSubmit
+  // handlers that call event.preventDefault() and in-document method="dialog" forms.
+  window.addEventListener('submit', function(event) {
+    if (event.defaultPrevented) {
+      return;
+    }
+    var element = getTargetElement(event.target);
+    if (!element) {
+      return;
+    }
+    var form =
+      element.tagName && element.tagName.toUpperCase() === 'FORM'
+        ? element
+        : typeof element.closest === 'function'
+          ? element.closest('form')
+          : null;
+    if (!form || typeof form.getAttribute !== 'function') {
+      return;
+    }
+    var submitter = event.submitter;
+    var hasSubmitterMethod = Boolean(
+      submitter && typeof submitter.hasAttribute === 'function' && submitter.hasAttribute('formmethod')
+    );
+    var method = (
+      (hasSubmitterMethod ? submitter.getAttribute('formmethod') : form.getAttribute('method')) || ''
+    )
+      .trim()
+      .toLowerCase();
+    if (method === 'dialog') {
+      return;
+    }
+    var hasSubmitterAction = Boolean(
+      submitter && typeof submitter.hasAttribute === 'function' && submitter.hasAttribute('formaction')
+    );
+    var rawAction = (
+      (hasSubmitterAction ? submitter.getAttribute('formaction') : form.getAttribute('action')) || ''
+    ).trim();
+
+    if (PROTOCOL_RELATIVE_RE.test(rawAction)) {
+      var protoActionUrl = parseHttpUrl('https:' + rawAction);
+      if (protoActionUrl && isSameSandboxOriginHttpUrl(protoActionUrl)) {
+        event.preventDefault();
+        postBlocked(rawAction);
+      }
+      return;
+    }
+
+    if (SCHEME_RE.test(rawAction)) {
+      var actionScheme = rawAction.slice(0, rawAction.indexOf(':') + 1).toLowerCase();
+      if (actionScheme === 'file:') {
+        event.preventDefault();
+        postBlocked(rawAction);
+        return;
+      }
+      if (actionScheme !== 'http:' && actionScheme !== 'https:') {
+        return;
+      }
+      var httpActionUrl = parseHttpUrl(rawAction);
+      if (httpActionUrl && isSameSandboxOriginHttpUrl(httpActionUrl)) {
+        event.preventDefault();
+        postBlocked(rawAction);
+      }
+      return;
+    }
+
+    var externalBase = getExternalBaseUrl();
+    if (externalBase) {
+      try {
+        var resolvedAction = new URL(rawAction, externalBase.href);
+        if (
+          (resolvedAction.protocol === 'http:' || resolvedAction.protocol === 'https:') &&
+          !isSameSandboxOriginHttpUrl(resolvedAction)
+        ) {
+          return;
+        }
+      } catch (err) {}
+    }
+
+    event.preventDefault();
+    postBlocked(rawAction);
+  });
+
+  // Defense-in-depth for cross-document relative navigations that bypass click/submit (for example
+  // programmatic form.submit() or clicks whose propagation was stopped without preventDefault).
+  if (window.navigation && typeof window.navigation.addEventListener === 'function') {
+    window.navigation.addEventListener('navigate', function(event) {
+      if (
+        event.defaultPrevented ||
+        !event.cancelable ||
+        event.hashChange ||
+        event.downloadRequest ||
+        event.navigationType === 'reload'
+      ) {
+        return;
+      }
+      var dest = event.destination;
+      if (!dest || dest.sameDocument) {
+        return;
+      }
+      var destUrl = typeof dest.url === 'string' ? dest.url.trim() : '';
+      var isBlockedDest = false;
+      if (!destUrl || destUrl === 'about:blank' || destUrl === 'about:blank#blocked') {
+        isBlockedDest = true;
+      } else {
+        try {
+          var parsedDest = new URL(destUrl);
+          if (
+            parsedDest.protocol === 'file:' ||
+            ((parsedDest.protocol === 'http:' || parsedDest.protocol === 'https:') &&
+              isSameSandboxOriginHttpUrl(parsedDest)) ||
+            isCurrentBlobDocumentUrl(parsedDest)
+          ) {
+            isBlockedDest = true;
+          }
+        } catch (err) {
+          isBlockedDest = true;
+        }
+      }
+      if (!isBlockedDest) {
+        return;
+      }
+      event.preventDefault();
+      var sourceEl = event.sourceElement;
+      var reportedHref = '';
+      if (sourceEl && typeof sourceEl.getAttribute === 'function') {
+        reportedHref = (
+          sourceEl.getAttribute('formaction') ||
+          sourceEl.getAttribute('href') ||
+          sourceEl.getAttribute('action') ||
+          ''
+        ).trim();
+        if (!reportedHref && sourceEl.form && typeof sourceEl.form.getAttribute === 'function') {
+          reportedHref = (sourceEl.form.getAttribute('action') || '').trim();
+        }
+      }
+      if (
+        !reportedHref &&
+        destUrl &&
+        destUrl.charAt(0) !== ':' &&
+        destUrl.indexOf('blob:') !== 0 &&
+        destUrl !== 'about:blank' &&
+        destUrl !== 'about:blank#blocked'
+      ) {
+        reportedHref = destUrl;
+      }
+      postBlocked(reportedHref);
+    });
+  }
+})();</script>
+<script data-bard-client-injected="true" data-gemini-inline-edit="true">(function() {
+  if (typeof document === 'undefined' || typeof window === 'undefined') {
+    return;
+  }
+  document.addEventListener('input', function(event) {
+    var target = event.target;
+    if (
+      target &&
+      (target.isContentEditable === true ||
+        (typeof target.hasAttribute === 'function' && target.hasAttribute('contenteditable')))
+    ) {
+      if (!document.documentElement) {
+        return;
+      }
+      var clonedDoc = document.cloneNode(true);
+      var injectedScripts = clonedDoc.querySelectorAll('[data-bard-client-injected="true"]');
+      for (var i = 0; i < injectedScripts.length; i++) {
+        if (injectedScripts[i].parentNode) {
+          injectedScripts[i].parentNode.removeChild(injectedScripts[i]);
+        }
+      }
+      window.parent.postMessage(
+        {
+          type: 'inlineEdit',
+          html: '<!DOCTYPE html>\n' + clonedDoc.documentElement.outerHTML
+        },
+        '*'
+      );
+    }
+  });
+})();</script>
+<script data-bard-client-injected="true">(function() {
+  if (typeof document === 'undefined' || typeof window === 'undefined') {
+    return;
+  }
+  var OVERLAY_SELECTOR =
+    'dialog[open], [role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"], [role="combobox"][aria-expanded="true"]';
+
+  function isVisibleOverlay(element) {
+    if (element.closest('[hidden], [aria-hidden="true"], [inert]')) {
+      return false;
+    }
+    if (window.getComputedStyle(element).visibility === 'hidden') {
+      return false;
+    }
+    for (var cur = element; cur; cur = cur.parentElement) {
+      if (window.getComputedStyle(cur).display === 'none') {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  function hasOpenOverlay() {
+    var candidates = document.querySelectorAll(OVERLAY_SELECTOR);
+    for (var i = 0; i < candidates.length; i++) {
+      if (isVisibleOverlay(candidates[i])) {
+        return true;
+      }
+    }
+    try {
+      if (document.querySelector('[popover]:popover-open')) {
+        return true;
+      }
+    } catch (err) {}
+    return false;
+  }
+
+  function isNonEmptySearchInput(target) {
+    return Boolean(target) &&
+      target.tagName === 'INPUT' &&
+      typeof target.type === 'string' &&
+      target.type.toLowerCase() === 'search' &&
+      typeof target.value === 'string' &&
+      target.value.length > 0;
+  }
+
+  function hasTextSelection() {
+    var selection = typeof window.getSelection === 'function' ? window.getSelection() : null;
+    return Boolean(selection) && !selection.isCollapsed && String(selection.toString()).trim().length > 0;
+  }
+
+  function isPlainEscape(event) {
+    return event.key === 'Escape' &&
+      !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey &&
+      !event.isComposing && !event.repeat && event.keyCode !== 229;
+  }
+
+  var blockedOnCapture = false;
+  window.addEventListener('keydown', function(event) {
+    if (event.key === 'Escape') {
+      blockedOnCapture =
+        hasOpenOverlay() || isNonEmptySearchInput(event.target) || hasTextSelection();
+    }
+  }, { capture: true });
+
+  window.addEventListener('keydown', function(event) {
+    if (!isPlainEscape(event) || event.defaultPrevented || blockedOnCapture) {
+      return;
+    }
+    setTimeout(function() {
+      if (event.defaultPrevented) {
+        return;
+      }
+      if (window.parent && window.parent !== window) {
+        window.parent.postMessage({ type: 'escapeKey' }, '*');
+      }
+    }, 0);
+  });
+})();</script>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Brain Reading Ai Program</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin="">
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&amp;display=swap" rel="stylesheet">
+  <style>
+    body {
+      font-family: "Inter", system-ui, -apple-system, sans-serif;
+      background-color: #f8fafc;
+      color: #0f172a;
+      margin: 0;
+    }
+    .hero-gradient {
+      background: linear-gradient(115deg, #2563eb 0%, #3730a3 55%, #0f172a 100%);
+    }
+    @media print {
+      body * {
+        visibility: hidden !important;
+      }
+      #lmsPrintArea,
+      #lmsPrintArea * {
+        visibility: visible !important;
+      }
+      #lmsPrintArea {
+        position: fixed !important;
+        inset: 0 !important;
+        width: 100% !important;
+        background: #ffffff !important;
+        padding: 24px !important;
+        z-index: 99999 !important;
+        box-shadow: none !important;
+        border: none !important;
+      }
+      .no-print {
+        display: none !important;
+      }
+    }
+  </style>
+<style>*, ::before, ::after{--tw-border-spacing-x:0;--tw-border-spacing-y:0;--tw-translate-x:0;--tw-translate-y:0;--tw-rotate:0;--tw-skew-x:0;--tw-skew-y:0;--tw-scale-x:1;--tw-scale-y:1;--tw-pan-x: ;--tw-pan-y: ;--tw-pinch-zoom: ;--tw-scroll-snap-strictness:proximity;--tw-gradient-from-position: ;--tw-gradient-via-position: ;--tw-gradient-to-position: ;--tw-ordinal: ;--tw-slashed-zero: ;--tw-numeric-figure: ;--tw-numeric-spacing: ;--tw-numeric-fraction: ;--tw-ring-inset: ;--tw-ring-offset-width:0px;--tw-ring-offset-color:#fff;--tw-ring-color:rgb(59 130 246 / 0.5);--tw-ring-offset-shadow:0 0 #0000;--tw-ring-shadow:0 0 #0000;--tw-shadow:0 0 #0000;--tw-shadow-colored:0 0 #0000;--tw-blur: ;--tw-brightness: ;--tw-contrast: ;--tw-grayscale: ;--tw-hue-rotate: ;--tw-invert: ;--tw-saturate: ;--tw-sepia: ;--tw-drop-shadow: ;--tw-backdrop-blur: ;--tw-backdrop-brightness: ;--tw-backdrop-contrast: ;--tw-backdrop-grayscale: ;--tw-backdrop-hue-rotate: ;--tw-backdrop-invert: ;--tw-backdrop-opacity: ;--tw-backdrop-saturate: ;--tw-backdrop-sepia: ;--tw-contain-size: ;--tw-contain-layout: ;--tw-contain-paint: ;--tw-contain-style: }::backdrop{--tw-border-spacing-x:0;--tw-border-spacing-y:0;--tw-translate-x:0;--tw-translate-y:0;--tw-rotate:0;--tw-skew-x:0;--tw-skew-y:0;--tw-scale-x:1;--tw-scale-y:1;--tw-pan-x: ;--tw-pan-y: ;--tw-pinch-zoom: ;--tw-scroll-snap-strictness:proximity;--tw-gradient-from-position: ;--tw-gradient-via-position: ;--tw-gradient-to-position: ;--tw-ordinal: ;--tw-slashed-zero: ;--tw-numeric-figure: ;--tw-numeric-spacing: ;--tw-numeric-fraction: ;--tw-ring-inset: ;--tw-ring-offset-width:0px;--tw-ring-offset-color:#fff;--tw-ring-color:rgb(59 130 246 / 0.5);--tw-ring-offset-shadow:0 0 #0000;--tw-ring-shadow:0 0 #0000;--tw-shadow:0 0 #0000;--tw-shadow-colored:0 0 #0000;--tw-blur: ;--tw-brightness: ;--tw-contrast: ;--tw-grayscale: ;--tw-hue-rotate: ;--tw-invert: ;--tw-saturate: ;--tw-sepia: ;--tw-drop-shadow: ;--tw-backdrop-blur: ;--tw-backdrop-brightness: ;--tw-backdrop-contrast: ;--tw-backdrop-grayscale: ;--tw-backdrop-hue-rotate: ;--tw-backdrop-invert: ;--tw-backdrop-opacity: ;--tw-backdrop-saturate: ;--tw-backdrop-sepia: ;--tw-contain-size: ;--tw-contain-layout: ;--tw-contain-paint: ;--tw-contain-style: }/* ! tailwindcss v3.4.17 | MIT License | https://tailwindcss.com */*,::after,::before{box-sizing:border-box;border-width:0;border-style:solid;border-color:#e5e7eb}::after,::before{--tw-content:''}:host,html{line-height:1.5;-webkit-text-size-adjust:100%;-moz-tab-size:4;tab-size:4;font-family:ui-sans-serif, system-ui, sans-serif, "Apple Color Emoji", "Segoe UI Emoji", "Segoe UI Symbol", "Noto Color Emoji";font-feature-settings:normal;font-variation-settings:normal;-webkit-tap-highlight-color:transparent}body{margin:0;line-height:inherit}hr{height:0;color:inherit;border-top-width:1px}abbr:where([title]){-webkit-text-decoration:underline dotted;text-decoration:underline dotted}h1,h2,h3,h4,h5,h6{font-size:inherit;font-weight:inherit}a{color:inherit;text-decoration:inherit}b,strong{font-weight:bolder}code,kbd,pre,samp{font-family:ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;font-feature-settings:normal;font-variation-settings:normal;font-size:1em}small{font-size:80%}sub,sup{font-size:75%;line-height:0;position:relative;vertical-align:baseline}sub{bottom:-.25em}sup{top:-.5em}table{text-indent:0;border-color:inherit;border-collapse:collapse}button,input,optgroup,select,textarea{font-family:inherit;font-feature-settings:inherit;font-variation-settings:inherit;font-size:100%;font-weight:inherit;line-height:inherit;letter-spacing:inherit;color:inherit;margin:0;padding:0}button,select{text-transform:none}button,input:where([type=button]),input:where([type=reset]),input:where([type=submit]){-webkit-appearance:button;background-color:transparent;background-image:none}:-moz-focusring{outline:auto}:-moz-ui-invalid{box-shadow:none}progress{vertical-align:baseline}::-webkit-inner-spin-button,::-webkit-outer-spin-button{height:auto}[type=search]{-webkit-appearance:textfield;outline-offset:-2px}::-webkit-search-decoration{-webkit-appearance:none}::-webkit-file-upload-button{-webkit-appearance:button;font:inherit}summary{display:list-item}blockquote,dd,dl,figure,h1,h2,h3,h4,h5,h6,hr,p,pre{margin:0}fieldset{margin:0;padding:0}legend{padding:0}menu,ol,ul{list-style:none;margin:0;padding:0}dialog{padding:0}textarea{resize:vertical}input::placeholder,textarea::placeholder{opacity:1;color:#9ca3af}[role=button],button{cursor:pointer}:disabled{cursor:default}audio,canvas,embed,iframe,img,object,svg,video{display:block;vertical-align:middle}img,video{max-width:100%;height:auto}[hidden]:where(:not([hidden=until-found])){display:none}.fixed{position:fixed}.sticky{position:sticky}.inset-0{inset:0px}.top-0{top:0px}.z-30{z-index:30}.z-50{z-index:50}.mx-auto{margin-left:auto;margin-right:auto}.mt-0\.5{margin-top:0.125rem}.mt-1{margin-top:0.25rem}.flex{display:flex}.inline-flex{display:inline-flex}.grid{display:grid}.hidden{display:none}.h-8{height:2rem}.max-h-60{max-height:15rem}.max-h-72{max-height:18rem}.max-h-\[90vh\]{max-height:90vh}.min-h-screen{min-height:100vh}.w-24{width:6rem}.w-36{width:9rem}.w-8{width:2rem}.w-full{width:100%}.max-w-3xl{max-width:48rem}.max-w-4xl{max-width:56rem}.max-w-7xl{max-width:80rem}.flex-1{flex:1 1 0%}.shrink-0{flex-shrink:0}.border-collapse{border-collapse:collapse}.cursor-pointer{cursor:pointer}.grid-cols-1{grid-template-columns:repeat(1, minmax(0, 1fr))}.grid-cols-2{grid-template-columns:repeat(2, minmax(0, 1fr))}.flex-col{flex-direction:column}.flex-wrap{flex-wrap:wrap}.items-start{align-items:flex-start}.items-center{align-items:center}.items-stretch{align-items:stretch}.justify-center{justify-content:center}.justify-between{justify-content:space-between}.gap-1\.5{gap:0.375rem}.gap-2{gap:0.5rem}.gap-2\.5{gap:0.625rem}.gap-3{gap:0.75rem}.space-y-2 > :not([hidden]) ~ :not([hidden]){--tw-space-y-reverse:0;margin-top:calc(0.5rem * calc(1 - var(--tw-space-y-reverse)));margin-bottom:calc(0.5rem * var(--tw-space-y-reverse))}.space-y-2\.5 > :not([hidden]) ~ :not([hidden]){--tw-space-y-reverse:0;margin-top:calc(0.625rem * calc(1 - var(--tw-space-y-reverse)));margin-bottom:calc(0.625rem * var(--tw-space-y-reverse))}.space-y-3 > :not([hidden]) ~ :not([hidden]){--tw-space-y-reverse:0;margin-top:calc(0.75rem * calc(1 - var(--tw-space-y-reverse)));margin-bottom:calc(0.75rem * var(--tw-space-y-reverse))}.space-y-4 > :not([hidden]) ~ :not([hidden]){--tw-space-y-reverse:0;margin-top:calc(1rem * calc(1 - var(--tw-space-y-reverse)));margin-bottom:calc(1rem * var(--tw-space-y-reverse))}.space-y-5 > :not([hidden]) ~ :not([hidden]){--tw-space-y-reverse:0;margin-top:calc(1.25rem * calc(1 - var(--tw-space-y-reverse)));margin-bottom:calc(1.25rem * var(--tw-space-y-reverse))}.space-y-1\.5 > :not([hidden]) ~ :not([hidden]){--tw-space-y-reverse:0;margin-top:calc(0.375rem * calc(1 - var(--tw-space-y-reverse)));margin-bottom:calc(0.375rem * var(--tw-space-y-reverse))}.divide-y > :not([hidden]) ~ :not([hidden]){--tw-divide-y-reverse:0;border-top-width:calc(1px * calc(1 - var(--tw-divide-y-reverse)));border-bottom-width:calc(1px * var(--tw-divide-y-reverse))}.divide-slate-100 > :not([hidden]) ~ :not([hidden]){--tw-divide-opacity:1;border-color:rgb(241 245 249 / var(--tw-divide-opacity, 1))}.self-start{align-self:flex-start}.overflow-hidden{overflow:hidden}.overflow-x-auto{overflow-x:auto}.overflow-y-auto{overflow-y:auto}.truncate{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.rounded{border-radius:0.25rem}.rounded-2xl{border-radius:1rem}.rounded-3xl{border-radius:1.5rem}.rounded-full{border-radius:9999px}.rounded-lg{border-radius:0.5rem}.rounded-xl{border-radius:0.75rem}.border{border-width:1px}.border-b{border-bottom-width:1px}.border-amber-300{--tw-border-opacity:1;border-color:rgb(252 211 77 / var(--tw-border-opacity, 1))}.border-emerald-200{--tw-border-opacity:1;border-color:rgb(167 243 208 / var(--tw-border-opacity, 1))}.border-emerald-500\/40{border-color:rgb(16 185 129 / 0.4)}.border-indigo-200{--tw-border-opacity:1;border-color:rgb(199 210 254 / var(--tw-border-opacity, 1))}.border-slate-100{--tw-border-opacity:1;border-color:rgb(241 245 249 / var(--tw-border-opacity, 1))}.border-slate-200{--tw-border-opacity:1;border-color:rgb(226 232 240 / var(--tw-border-opacity, 1))}.border-slate-300{--tw-border-opacity:1;border-color:rgb(203 213 225 / var(--tw-border-opacity, 1))}.border-slate-700{--tw-border-opacity:1;border-color:rgb(51 65 85 / var(--tw-border-opacity, 1))}.border-slate-800{--tw-border-opacity:1;border-color:rgb(30 41 59 / var(--tw-border-opacity, 1))}.border-white\/20{border-color:rgb(255 255 255 / 0.2)}.border-white\/25{border-color:rgb(255 255 255 / 0.25)}.border-indigo-500{--tw-border-opacity:1;border-color:rgb(99 102 241 / var(--tw-border-opacity, 1))}.border-indigo-600{--tw-border-opacity:1;border-color:rgb(79 70 229 / var(--tw-border-opacity, 1))}.border-slate-900{--tw-border-opacity:1;border-color:rgb(15 23 42 / var(--tw-border-opacity, 1))}.border-white{--tw-border-opacity:1;border-color:rgb(255 255 255 / var(--tw-border-opacity, 1))}.bg-amber-400{--tw-bg-opacity:1;background-color:rgb(251 191 36 / var(--tw-bg-opacity, 1))}.bg-amber-50{--tw-bg-opacity:1;background-color:rgb(255 251 235 / var(--tw-bg-opacity, 1))}.bg-amber-500{--tw-bg-opacity:1;background-color:rgb(245 158 11 / var(--tw-bg-opacity, 1))}.bg-cyan-400{--tw-bg-opacity:1;background-color:rgb(34 211 238 / var(--tw-bg-opacity, 1))}.bg-emerald-50{--tw-bg-opacity:1;background-color:rgb(236 253 245 / var(--tw-bg-opacity, 1))}.bg-emerald-500{--tw-bg-opacity:1;background-color:rgb(16 185 129 / var(--tw-bg-opacity, 1))}.bg-emerald-500\/20{background-color:rgb(16 185 129 / 0.2)}.bg-emerald-600{--tw-bg-opacity:1;background-color:rgb(5 150 105 / var(--tw-bg-opacity, 1))}.bg-emerald-700{--tw-bg-opacity:1;background-color:rgb(4 120 87 / var(--tw-bg-opacity, 1))}.bg-emerald-800{--tw-bg-opacity:1;background-color:rgb(6 95 70 / var(--tw-bg-opacity, 1))}.bg-indigo-100{--tw-bg-opacity:1;background-color:rgb(224 231 255 / var(--tw-bg-opacity, 1))}.bg-indigo-50{--tw-bg-opacity:1;background-color:rgb(238 242 255 / var(--tw-bg-opacity, 1))}.bg-indigo-600{--tw-bg-opacity:1;background-color:rgb(79 70 229 / var(--tw-bg-opacity, 1))}.bg-rose-100{--tw-bg-opacity:1;background-color:rgb(255 228 230 / var(--tw-bg-opacity, 1))}.bg-slate-200{--tw-bg-opacity:1;background-color:rgb(226 232 240 / var(--tw-bg-opacity, 1))}.bg-slate-50{--tw-bg-opacity:1;background-color:rgb(248 250 252 / var(--tw-bg-opacity, 1))}.bg-slate-800{--tw-bg-opacity:1;background-color:rgb(30 41 59 / var(--tw-bg-opacity, 1))}.bg-slate-900{--tw-bg-opacity:1;background-color:rgb(15 23 42 / var(--tw-bg-opacity, 1))}.bg-slate-900\/90{background-color:rgb(15 23 42 / 0.9)}.bg-slate-950{--tw-bg-opacity:1;background-color:rgb(2 6 23 / var(--tw-bg-opacity, 1))}.bg-slate-950\/35{background-color:rgb(2 6 23 / 0.35)}.bg-slate-950\/40{background-color:rgb(2 6 23 / 0.4)}.bg-slate-950\/70{background-color:rgb(2 6 23 / 0.7)}.bg-transparent{background-color:transparent}.bg-white{--tw-bg-opacity:1;background-color:rgb(255 255 255 / var(--tw-bg-opacity, 1))}.bg-white\/15{background-color:rgb(255 255 255 / 0.15)}.bg-slate-100{--tw-bg-opacity:1;background-color:rgb(241 245 249 / var(--tw-bg-opacity, 1))}.bg-white\/10{background-color:rgb(255 255 255 / 0.1)}.bg-emerald-100{--tw-bg-opacity:1;background-color:rgb(209 250 229 / var(--tw-bg-opacity, 1))}.p-1{padding:0.25rem}.p-2{padding:0.5rem}.p-3{padding:0.75rem}.p-4{padding:1rem}.p-5{padding:1.25rem}.p-2\.5{padding:0.625rem}.px-1\.5{padding-left:0.375rem;padding-right:0.375rem}.px-2{padding-left:0.5rem;padding-right:0.5rem}.px-2\.5{padding-left:0.625rem;padding-right:0.625rem}.px-3{padding-left:0.75rem;padding-right:0.75rem}.px-4{padding-left:1rem;padding-right:1rem}.px-5{padding-left:1.25rem;padding-right:1.25rem}.py-0\.5{padding-top:0.125rem;padding-bottom:0.125rem}.py-1{padding-top:0.25rem;padding-bottom:0.25rem}.py-1\.5{padding-top:0.375rem;padding-bottom:0.375rem}.py-2{padding-top:0.5rem;padding-bottom:0.5rem}.py-3{padding-top:0.75rem;padding-bottom:0.75rem}.py-4{padding-top:1rem;padding-bottom:1rem}.py-5{padding-top:1.25rem;padding-bottom:1.25rem}.px-3\.5{padding-left:0.875rem;padding-right:0.875rem}.pb-3{padding-bottom:0.75rem}.pb-4{padding-bottom:1rem}.pr-1{padding-right:0.25rem}.pt-1{padding-top:0.25rem}.pt-4{padding-top:1rem}.text-left{text-align:left}.text-center{text-align:center}.text-right{text-align:right}.font-mono{font-family:ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace}.text-2xl{font-size:1.5rem;line-height:2rem}.text-\[11px\]{font-size:11px}.text-base{font-size:1rem;line-height:1.5rem}.text-lg{font-size:1.125rem;line-height:1.75rem}.text-sm{font-size:0.875rem;line-height:1.25rem}.text-xs{font-size:0.75rem;line-height:1rem}.font-bold{font-weight:700}.font-extrabold{font-weight:800}.font-semibold{font-weight:600}.uppercase{text-transform:uppercase}.tracking-tight{letter-spacing:-0.025em}.tracking-wider{letter-spacing:0.05em}.text-amber-800{--tw-text-opacity:1;color:rgb(146 64 14 / var(--tw-text-opacity, 1))}.text-amber-900{--tw-text-opacity:1;color:rgb(120 53 15 / var(--tw-text-opacity, 1))}.text-emerald-100{--tw-text-opacity:1;color:rgb(209 250 229 / var(--tw-text-opacity, 1))}.text-emerald-300{--tw-text-opacity:1;color:rgb(110 231 183 / var(--tw-text-opacity, 1))}.text-emerald-700{--tw-text-opacity:1;color:rgb(4 120 87 / var(--tw-text-opacity, 1))}.text-emerald-900{--tw-text-opacity:1;color:rgb(6 78 59 / var(--tw-text-opacity, 1))}.text-indigo-100{--tw-text-opacity:1;color:rgb(224 231 255 / var(--tw-text-opacity, 1))}.text-indigo-300{--tw-text-opacity:1;color:rgb(165 180 252 / var(--tw-text-opacity, 1))}.text-indigo-600{--tw-text-opacity:1;color:rgb(79 70 229 / var(--tw-text-opacity, 1))}.text-indigo-700{--tw-text-opacity:1;color:rgb(67 56 202 / var(--tw-text-opacity, 1))}.text-indigo-900{--tw-text-opacity:1;color:rgb(49 46 129 / var(--tw-text-opacity, 1))}.text-rose-700{--tw-text-opacity:1;color:rgb(190 18 60 / var(--tw-text-opacity, 1))}.text-slate-100{--tw-text-opacity:1;color:rgb(241 245 249 / var(--tw-text-opacity, 1))}.text-slate-200{--tw-text-opacity:1;color:rgb(226 232 240 / var(--tw-text-opacity, 1))}.text-slate-400{--tw-text-opacity:1;color:rgb(148 163 184 / var(--tw-text-opacity, 1))}.text-slate-500{--tw-text-opacity:1;color:rgb(100 116 139 / var(--tw-text-opacity, 1))}.text-slate-700{--tw-text-opacity:1;color:rgb(51 65 85 / var(--tw-text-opacity, 1))}.text-slate-800{--tw-text-opacity:1;color:rgb(30 41 59 / var(--tw-text-opacity, 1))}.text-slate-900{--tw-text-opacity:1;color:rgb(15 23 42 / var(--tw-text-opacity, 1))}.text-slate-950{--tw-text-opacity:1;color:rgb(2 6 23 / var(--tw-text-opacity, 1))}.text-white{--tw-text-opacity:1;color:rgb(255 255 255 / var(--tw-text-opacity, 1))}.text-white\/50{color:rgb(255 255 255 / 0.5)}.text-slate-600{--tw-text-opacity:1;color:rgb(71 85 105 / var(--tw-text-opacity, 1))}.shadow-2xl{--tw-shadow:0 25px 50px -12px rgb(0 0 0 / 0.25);--tw-shadow-colored:0 25px 50px -12px var(--tw-shadow-color);box-shadow:var(--tw-ring-offset-shadow, 0 0 #0000), var(--tw-ring-shadow, 0 0 #0000), var(--tw-shadow)}.shadow-sm{--tw-shadow:0 1px 2px 0 rgb(0 0 0 / 0.05);--tw-shadow-colored:0 1px 2px 0 var(--tw-shadow-color);box-shadow:var(--tw-ring-offset-shadow, 0 0 #0000), var(--tw-ring-shadow, 0 0 #0000), var(--tw-shadow)}.shadow-xl{--tw-shadow:0 20px 25px -5px rgb(0 0 0 / 0.1), 0 8px 10px -6px rgb(0 0 0 / 0.1);--tw-shadow-colored:0 20px 25px -5px var(--tw-shadow-color), 0 8px 10px -6px var(--tw-shadow-color);box-shadow:var(--tw-ring-offset-shadow, 0 0 #0000), var(--tw-ring-shadow, 0 0 #0000), var(--tw-shadow)}.backdrop-blur-sm{--tw-backdrop-blur:blur(4px);-webkit-backdrop-filter:var(--tw-backdrop-blur) var(--tw-backdrop-brightness) var(--tw-backdrop-contrast) var(--tw-backdrop-grayscale) var(--tw-backdrop-hue-rotate) var(--tw-backdrop-invert) var(--tw-backdrop-opacity) var(--tw-backdrop-saturate) var(--tw-backdrop-sepia);backdrop-filter:var(--tw-backdrop-blur) var(--tw-backdrop-brightness) var(--tw-backdrop-contrast) var(--tw-backdrop-grayscale) var(--tw-backdrop-hue-rotate) var(--tw-backdrop-invert) var(--tw-backdrop-opacity) var(--tw-backdrop-saturate) var(--tw-backdrop-sepia)}.hover\:bg-amber-300:hover{--tw-bg-opacity:1;background-color:rgb(252 211 77 / var(--tw-bg-opacity, 1))}.hover\:bg-amber-400:hover{--tw-bg-opacity:1;background-color:rgb(251 191 36 / var(--tw-bg-opacity, 1))}.hover\:bg-emerald-400:hover{--tw-bg-opacity:1;background-color:rgb(52 211 153 / var(--tw-bg-opacity, 1))}.hover\:bg-emerald-500:hover{--tw-bg-opacity:1;background-color:rgb(16 185 129 / var(--tw-bg-opacity, 1))}.hover\:bg-emerald-900:hover{--tw-bg-opacity:1;background-color:rgb(6 78 59 / var(--tw-bg-opacity, 1))}.hover\:bg-indigo-200:hover{--tw-bg-opacity:1;background-color:rgb(199 210 254 / var(--tw-bg-opacity, 1))}.hover\:bg-indigo-500:hover{--tw-bg-opacity:1;background-color:rgb(99 102 241 / var(--tw-bg-opacity, 1))}.hover\:bg-slate-300:hover{--tw-bg-opacity:1;background-color:rgb(203 213 225 / var(--tw-bg-opacity, 1))}.hover\:bg-slate-700:hover{--tw-bg-opacity:1;background-color:rgb(51 65 85 / var(--tw-bg-opacity, 1))}.hover\:bg-slate-800:hover{--tw-bg-opacity:1;background-color:rgb(30 41 59 / var(--tw-bg-opacity, 1))}.hover\:bg-white\/10:hover{background-color:rgb(255 255 255 / 0.1)}.focus\:border-indigo-400:focus{--tw-border-opacity:1;border-color:rgb(129 140 248 / var(--tw-border-opacity, 1))}.focus\:border-indigo-500:focus{--tw-border-opacity:1;border-color:rgb(99 102 241 / var(--tw-border-opacity, 1))}.focus\:outline-none:focus{outline:2px solid transparent;outline-offset:2px}@media (min-width: 640px){.sm\:w-44{width:11rem}.sm\:w-56{width:14rem}.sm\:grid-cols-3{grid-template-columns:repeat(3, minmax(0, 1fr))}.sm\:grid-cols-4{grid-template-columns:repeat(4, minmax(0, 1fr))}.sm\:flex-row{flex-direction:row}.sm\:items-center{align-items:center}.sm\:justify-between{justify-content:space-between}.sm\:self-auto{align-self:auto}.sm\:p-6{padding:1.5rem}.sm\:p-7{padding:1.75rem}.sm\:px-6{padding-left:1.5rem;padding-right:1.5rem}.sm\:text-3xl{font-size:1.875rem;line-height:2.25rem}.sm\:text-lg{font-size:1.125rem;line-height:1.75rem}.sm\:text-sm{font-size:0.875rem;line-height:1.25rem}.sm\:text-xl{font-size:1.25rem;line-height:1.75rem}.sm\:text-base{font-size:1rem;line-height:1.5rem}}@media (min-width: 768px){.md\:grid-cols-4{grid-template-columns:repeat(4, minmax(0, 1fr))}.md\:flex-row{flex-direction:row}.md\:items-center{align-items:center}.md\:justify-between{justify-content:space-between}}@media (min-width: 1024px){.lg\:grid-cols-5{grid-template-columns:repeat(5, minmax(0, 1fr))}.lg\:grid-cols-7{grid-template-columns:repeat(7, minmax(0, 1fr))}}</style><style>*, ::before, ::after{--tw-border-spacing-x:0;--tw-border-spacing-y:0;--tw-translate-x:0;--tw-translate-y:0;--tw-rotate:0;--tw-skew-x:0;--tw-skew-y:0;--tw-scale-x:1;--tw-scale-y:1;--tw-pan-x: ;--tw-pan-y: ;--tw-pinch-zoom: ;--tw-scroll-snap-strictness:proximity;--tw-gradient-from-position: ;--tw-gradient-via-position: ;--tw-gradient-to-position: ;--tw-ordinal: ;--tw-slashed-zero: ;--tw-numeric-figure: ;--tw-numeric-spacing: ;--tw-numeric-fraction: ;--tw-ring-inset: ;--tw-ring-offset-width:0px;--tw-ring-offset-color:#fff;--tw-ring-color:rgb(59 130 246 / 0.5);--tw-ring-offset-shadow:0 0 #0000;--tw-ring-shadow:0 0 #0000;--tw-shadow:0 0 #0000;--tw-shadow-colored:0 0 #0000;--tw-blur: ;--tw-brightness: ;--tw-contrast: ;--tw-grayscale: ;--tw-hue-rotate: ;--tw-invert: ;--tw-saturate: ;--tw-sepia: ;--tw-drop-shadow: ;--tw-backdrop-blur: ;--tw-backdrop-brightness: ;--tw-backdrop-contrast: ;--tw-backdrop-grayscale: ;--tw-backdrop-hue-rotate: ;--tw-backdrop-invert: ;--tw-backdrop-opacity: ;--tw-backdrop-saturate: ;--tw-backdrop-sepia: ;--tw-contain-size: ;--tw-contain-layout: ;--tw-contain-paint: ;--tw-contain-style: }::backdrop{--tw-border-spacing-x:0;--tw-border-spacing-y:0;--tw-translate-x:0;--tw-translate-y:0;--tw-rotate:0;--tw-skew-x:0;--tw-skew-y:0;--tw-scale-x:1;--tw-scale-y:1;--tw-pan-x: ;--tw-pan-y: ;--tw-pinch-zoom: ;--tw-scroll-snap-strictness:proximity;--tw-gradient-from-position: ;--tw-gradient-via-position: ;--tw-gradient-to-position: ;--tw-ordinal: ;--tw-slashed-zero: ;--tw-numeric-figure: ;--tw-numeric-spacing: ;--tw-numeric-fraction: ;--tw-ring-inset: ;--tw-ring-offset-width:0px;--tw-ring-offset-color:#fff;--tw-ring-color:rgb(59 130 246 / 0.5);--tw-ring-offset-shadow:0 0 #0000;--tw-ring-shadow:0 0 #0000;--tw-shadow:0 0 #0000;--tw-shadow-colored:0 0 #0000;--tw-blur: ;--tw-brightness: ;--tw-contrast: ;--tw-grayscale: ;--tw-hue-rotate: ;--tw-invert: ;--tw-saturate: ;--tw-sepia: ;--tw-drop-shadow: ;--tw-backdrop-blur: ;--tw-backdrop-brightness: ;--tw-backdrop-contrast: ;--tw-backdrop-grayscale: ;--tw-backdrop-hue-rotate: ;--tw-backdrop-invert: ;--tw-backdrop-opacity: ;--tw-backdrop-saturate: ;--tw-backdrop-sepia: ;--tw-contain-size: ;--tw-contain-layout: ;--tw-contain-paint: ;--tw-contain-style: }/* ! tailwindcss v3.4.17 | MIT License | https://tailwindcss.com */*,::after,::before{box-sizing:border-box;border-width:0;border-style:solid;border-color:#e5e7eb}::after,::before{--tw-content:''}:host,html{line-height:1.5;-webkit-text-size-adjust:100%;-moz-tab-size:4;tab-size:4;font-family:ui-sans-serif, system-ui, sans-serif, "Apple Color Emoji", "Segoe UI Emoji", "Segoe UI Symbol", "Noto Color Emoji";font-feature-settings:normal;font-variation-settings:normal;-webkit-tap-highlight-color:transparent}body{margin:0;line-height:inherit}hr{height:0;color:inherit;border-top-width:1px}abbr:where([title]){-webkit-text-decoration:underline dotted;text-decoration:underline dotted}h1,h2,h3,h4,h5,h6{font-size:inherit;font-weight:inherit}a{color:inherit;text-decoration:inherit}b,strong{font-weight:bolder}code,kbd,pre,samp{font-family:ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;font-feature-settings:normal;font-variation-settings:normal;font-size:1em}small{font-size:80%}sub,sup{font-size:75%;line-height:0;position:relative;vertical-align:baseline}sub{bottom:-.25em}sup{top:-.5em}table{text-indent:0;border-color:inherit;border-collapse:collapse}button,input,optgroup,select,textarea{font-family:inherit;font-feature-settings:inherit;font-variation-settings:inherit;font-size:100%;font-weight:inherit;line-height:inherit;letter-spacing:inherit;color:inherit;margin:0;padding:0}button,select{text-transform:none}button,input:where([type=button]),input:where([type=reset]),input:where([type=submit]){-webkit-appearance:button;background-color:transparent;background-image:none}:-moz-focusring{outline:auto}:-moz-ui-invalid{box-shadow:none}progress{vertical-align:baseline}::-webkit-inner-spin-button,::-webkit-outer-spin-button{height:auto}[type=search]{-webkit-appearance:textfield;outline-offset:-2px}::-webkit-search-decoration{-webkit-appearance:none}::-webkit-file-upload-button{-webkit-appearance:button;font:inherit}summary{display:list-item}blockquote,dd,dl,figure,h1,h2,h3,h4,h5,h6,hr,p,pre{margin:0}fieldset{margin:0;padding:0}legend{padding:0}menu,ol,ul{list-style:none;margin:0;padding:0}dialog{padding:0}textarea{resize:vertical}input::placeholder,textarea::placeholder{opacity:1;color:#9ca3af}[role=button],button{cursor:pointer}:disabled{cursor:default}audio,canvas,embed,iframe,img,object,svg,video{display:block;vertical-align:middle}img,video{max-width:100%;height:auto}[hidden]:where(:not([hidden=until-found])){display:none}.fixed{position:fixed}.sticky{position:sticky}.inset-0{inset:0px}.top-0{top:0px}.z-30{z-index:30}.z-50{z-index:50}.mx-auto{margin-left:auto;margin-right:auto}.mt-0\.5{margin-top:0.125rem}.mt-1{margin-top:0.25rem}.flex{display:flex}.inline-flex{display:inline-flex}.grid{display:grid}.hidden{display:none}.h-8{height:2rem}.max-h-60{max-height:15rem}.max-h-72{max-height:18rem}.max-h-\[90vh\]{max-height:90vh}.min-h-screen{min-height:100vh}.w-24{width:6rem}.w-36{width:9rem}.w-8{width:2rem}.w-full{width:100%}.max-w-3xl{max-width:48rem}.max-w-4xl{max-width:56rem}.max-w-7xl{max-width:80rem}.flex-1{flex:1 1 0%}.shrink-0{flex-shrink:0}.border-collapse{border-collapse:collapse}.cursor-pointer{cursor:pointer}.grid-cols-1{grid-template-columns:repeat(1, minmax(0, 1fr))}.grid-cols-2{grid-template-columns:repeat(2, minmax(0, 1fr))}.flex-col{flex-direction:column}.flex-wrap{flex-wrap:wrap}.items-start{align-items:flex-start}.items-center{align-items:center}.items-stretch{align-items:stretch}.justify-center{justify-content:center}.justify-between{justify-content:space-between}.gap-1\.5{gap:0.375rem}.gap-2{gap:0.5rem}.gap-2\.5{gap:0.625rem}.gap-3{gap:0.75rem}.space-y-1\.5 > :not([hidden]) ~ :not([hidden]){--tw-space-y-reverse:0;margin-top:calc(0.375rem * calc(1 - var(--tw-space-y-reverse)));margin-bottom:calc(0.375rem * var(--tw-space-y-reverse))}.space-y-2 > :not([hidden]) ~ :not([hidden]){--tw-space-y-reverse:0;margin-top:calc(0.5rem * calc(1 - var(--tw-space-y-reverse)));margin-bottom:calc(0.5rem * var(--tw-space-y-reverse))}.space-y-2\.5 > :not([hidden]) ~ :not([hidden]){--tw-space-y-reverse:0;margin-top:calc(0.625rem * calc(1 - var(--tw-space-y-reverse)));margin-bottom:calc(0.625rem * var(--tw-space-y-reverse))}.space-y-3 > :not([hidden]) ~ :not([hidden]){--tw-space-y-reverse:0;margin-top:calc(0.75rem * calc(1 - var(--tw-space-y-reverse)));margin-bottom:calc(0.75rem * var(--tw-space-y-reverse))}.space-y-4 > :not([hidden]) ~ :not([hidden]){--tw-space-y-reverse:0;margin-top:calc(1rem * calc(1 - var(--tw-space-y-reverse)));margin-bottom:calc(1rem * var(--tw-space-y-reverse))}.space-y-5 > :not([hidden]) ~ :not([hidden]){--tw-space-y-reverse:0;margin-top:calc(1.25rem * calc(1 - var(--tw-space-y-reverse)));margin-bottom:calc(1.25rem * var(--tw-space-y-reverse))}.divide-y > :not([hidden]) ~ :not([hidden]){--tw-divide-y-reverse:0;border-top-width:calc(1px * calc(1 - var(--tw-divide-y-reverse)));border-bottom-width:calc(1px * var(--tw-divide-y-reverse))}.divide-slate-100 > :not([hidden]) ~ :not([hidden]){--tw-divide-opacity:1;border-color:rgb(241 245 249 / var(--tw-divide-opacity, 1))}.self-start{align-self:flex-start}.overflow-hidden{overflow:hidden}.overflow-x-auto{overflow-x:auto}.overflow-y-auto{overflow-y:auto}.truncate{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.rounded{border-radius:0.25rem}.rounded-2xl{border-radius:1rem}.rounded-3xl{border-radius:1.5rem}.rounded-full{border-radius:9999px}.rounded-lg{border-radius:0.5rem}.rounded-xl{border-radius:0.75rem}.border{border-width:1px}.border-b{border-bottom-width:1px}.border-amber-300{--tw-border-opacity:1;border-color:rgb(252 211 77 / var(--tw-border-opacity, 1))}.border-emerald-200{--tw-border-opacity:1;border-color:rgb(167 243 208 / var(--tw-border-opacity, 1))}.border-emerald-500\/40{border-color:rgb(16 185 129 / 0.4)}.border-indigo-200{--tw-border-opacity:1;border-color:rgb(199 210 254 / var(--tw-border-opacity, 1))}.border-indigo-500{--tw-border-opacity:1;border-color:rgb(99 102 241 / var(--tw-border-opacity, 1))}.border-indigo-600{--tw-border-opacity:1;border-color:rgb(79 70 229 / var(--tw-border-opacity, 1))}.border-slate-100{--tw-border-opacity:1;border-color:rgb(241 245 249 / var(--tw-border-opacity, 1))}.border-slate-200{--tw-border-opacity:1;border-color:rgb(226 232 240 / var(--tw-border-opacity, 1))}.border-slate-300{--tw-border-opacity:1;border-color:rgb(203 213 225 / var(--tw-border-opacity, 1))}.border-slate-700{--tw-border-opacity:1;border-color:rgb(51 65 85 / var(--tw-border-opacity, 1))}.border-slate-800{--tw-border-opacity:1;border-color:rgb(30 41 59 / var(--tw-border-opacity, 1))}.border-slate-900{--tw-border-opacity:1;border-color:rgb(15 23 42 / var(--tw-border-opacity, 1))}.border-white{--tw-border-opacity:1;border-color:rgb(255 255 255 / var(--tw-border-opacity, 1))}.border-white\/20{border-color:rgb(255 255 255 / 0.2)}.border-white\/25{border-color:rgb(255 255 255 / 0.25)}.bg-amber-400{--tw-bg-opacity:1;background-color:rgb(251 191 36 / var(--tw-bg-opacity, 1))}.bg-amber-50{--tw-bg-opacity:1;background-color:rgb(255 251 235 / var(--tw-bg-opacity, 1))}.bg-amber-500{--tw-bg-opacity:1;background-color:rgb(245 158 11 / var(--tw-bg-opacity, 1))}.bg-cyan-400{--tw-bg-opacity:1;background-color:rgb(34 211 238 / var(--tw-bg-opacity, 1))}.bg-emerald-100{--tw-bg-opacity:1;background-color:rgb(209 250 229 / var(--tw-bg-opacity, 1))}.bg-emerald-50{--tw-bg-opacity:1;background-color:rgb(236 253 245 / var(--tw-bg-opacity, 1))}.bg-emerald-500{--tw-bg-opacity:1;background-color:rgb(16 185 129 / var(--tw-bg-opacity, 1))}.bg-emerald-500\/20{background-color:rgb(16 185 129 / 0.2)}.bg-emerald-600{--tw-bg-opacity:1;background-color:rgb(5 150 105 / var(--tw-bg-opacity, 1))}.bg-emerald-700{--tw-bg-opacity:1;background-color:rgb(4 120 87 / var(--tw-bg-opacity, 1))}.bg-emerald-800{--tw-bg-opacity:1;background-color:rgb(6 95 70 / var(--tw-bg-opacity, 1))}.bg-indigo-100{--tw-bg-opacity:1;background-color:rgb(224 231 255 / var(--tw-bg-opacity, 1))}.bg-indigo-50{--tw-bg-opacity:1;background-color:rgb(238 242 255 / var(--tw-bg-opacity, 1))}.bg-indigo-600{--tw-bg-opacity:1;background-color:rgb(79 70 229 / var(--tw-bg-opacity, 1))}.bg-slate-100{--tw-bg-opacity:1;background-color:rgb(241 245 249 / var(--tw-bg-opacity, 1))}.bg-slate-200{--tw-bg-opacity:1;background-color:rgb(226 232 240 / var(--tw-bg-opacity, 1))}.bg-slate-50{--tw-bg-opacity:1;background-color:rgb(248 250 252 / var(--tw-bg-opacity, 1))}.bg-slate-800{--tw-bg-opacity:1;background-color:rgb(30 41 59 / var(--tw-bg-opacity, 1))}.bg-slate-900{--tw-bg-opacity:1;background-color:rgb(15 23 42 / var(--tw-bg-opacity, 1))}.bg-slate-900\/90{background-color:rgb(15 23 42 / 0.9)}.bg-slate-950{--tw-bg-opacity:1;background-color:rgb(2 6 23 / var(--tw-bg-opacity, 1))}.bg-slate-950\/35{background-color:rgb(2 6 23 / 0.35)}.bg-slate-950\/40{background-color:rgb(2 6 23 / 0.4)}.bg-slate-950\/70{background-color:rgb(2 6 23 / 0.7)}.bg-transparent{background-color:transparent}.bg-white{--tw-bg-opacity:1;background-color:rgb(255 255 255 / var(--tw-bg-opacity, 1))}.bg-white\/10{background-color:rgb(255 255 255 / 0.1)}.bg-white\/15{background-color:rgb(255 255 255 / 0.15)}.bg-rose-100{--tw-bg-opacity:1;background-color:rgb(255 228 230 / var(--tw-bg-opacity, 1))}.p-1{padding:0.25rem}.p-2{padding:0.5rem}.p-2\.5{padding:0.625rem}.p-3{padding:0.75rem}.p-4{padding:1rem}.p-5{padding:1.25rem}.px-1\.5{padding-left:0.375rem;padding-right:0.375rem}.px-2{padding-left:0.5rem;padding-right:0.5rem}.px-2\.5{padding-left:0.625rem;padding-right:0.625rem}.px-3{padding-left:0.75rem;padding-right:0.75rem}.px-3\.5{padding-left:0.875rem;padding-right:0.875rem}.px-4{padding-left:1rem;padding-right:1rem}.px-5{padding-left:1.25rem;padding-right:1.25rem}.py-0\.5{padding-top:0.125rem;padding-bottom:0.125rem}.py-1{padding-top:0.25rem;padding-bottom:0.25rem}.py-1\.5{padding-top:0.375rem;padding-bottom:0.375rem}.py-2{padding-top:0.5rem;padding-bottom:0.5rem}.py-3{padding-top:0.75rem;padding-bottom:0.75rem}.py-4{padding-top:1rem;padding-bottom:1rem}.py-5{padding-top:1.25rem;padding-bottom:1.25rem}.pb-3{padding-bottom:0.75rem}.pb-4{padding-bottom:1rem}.pr-1{padding-right:0.25rem}.pt-1{padding-top:0.25rem}.pt-4{padding-top:1rem}.text-left{text-align:left}.text-center{text-align:center}.text-right{text-align:right}.font-mono{font-family:ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace}.text-2xl{font-size:1.5rem;line-height:2rem}.text-\[11px\]{font-size:11px}.text-base{font-size:1rem;line-height:1.5rem}.text-lg{font-size:1.125rem;line-height:1.75rem}.text-sm{font-size:0.875rem;line-height:1.25rem}.text-xs{font-size:0.75rem;line-height:1rem}.font-bold{font-weight:700}.font-extrabold{font-weight:800}.font-semibold{font-weight:600}.uppercase{text-transform:uppercase}.tracking-tight{letter-spacing:-0.025em}.tracking-wider{letter-spacing:0.05em}.text-amber-800{--tw-text-opacity:1;color:rgb(146 64 14 / var(--tw-text-opacity, 1))}.text-amber-900{--tw-text-opacity:1;color:rgb(120 53 15 / var(--tw-text-opacity, 1))}.text-emerald-100{--tw-text-opacity:1;color:rgb(209 250 229 / var(--tw-text-opacity, 1))}.text-emerald-300{--tw-text-opacity:1;color:rgb(110 231 183 / var(--tw-text-opacity, 1))}.text-emerald-700{--tw-text-opacity:1;color:rgb(4 120 87 / var(--tw-text-opacity, 1))}.text-emerald-900{--tw-text-opacity:1;color:rgb(6 78 59 / var(--tw-text-opacity, 1))}.text-indigo-100{--tw-text-opacity:1;color:rgb(224 231 255 / var(--tw-text-opacity, 1))}.text-indigo-300{--tw-text-opacity:1;color:rgb(165 180 252 / var(--tw-text-opacity, 1))}.text-indigo-600{--tw-text-opacity:1;color:rgb(79 70 229 / var(--tw-text-opacity, 1))}.text-indigo-700{--tw-text-opacity:1;color:rgb(67 56 202 / var(--tw-text-opacity, 1))}.text-indigo-900{--tw-text-opacity:1;color:rgb(49 46 129 / var(--tw-text-opacity, 1))}.text-slate-100{--tw-text-opacity:1;color:rgb(241 245 249 / var(--tw-text-opacity, 1))}.text-slate-200{--tw-text-opacity:1;color:rgb(226 232 240 / var(--tw-text-opacity, 1))}.text-slate-400{--tw-text-opacity:1;color:rgb(148 163 184 / var(--tw-text-opacity, 1))}.text-slate-500{--tw-text-opacity:1;color:rgb(100 116 139 / var(--tw-text-opacity, 1))}.text-slate-600{--tw-text-opacity:1;color:rgb(71 85 105 / var(--tw-text-opacity, 1))}.text-slate-700{--tw-text-opacity:1;color:rgb(51 65 85 / var(--tw-text-opacity, 1))}.text-slate-800{--tw-text-opacity:1;color:rgb(30 41 59 / var(--tw-text-opacity, 1))}.text-slate-900{--tw-text-opacity:1;color:rgb(15 23 42 / var(--tw-text-opacity, 1))}.text-slate-950{--tw-text-opacity:1;color:rgb(2 6 23 / var(--tw-text-opacity, 1))}.text-white{--tw-text-opacity:1;color:rgb(255 255 255 / var(--tw-text-opacity, 1))}.text-white\/50{color:rgb(255 255 255 / 0.5)}.text-rose-700{--tw-text-opacity:1;color:rgb(190 18 60 / var(--tw-text-opacity, 1))}.shadow-2xl{--tw-shadow:0 25px 50px -12px rgb(0 0 0 / 0.25);--tw-shadow-colored:0 25px 50px -12px var(--tw-shadow-color);box-shadow:var(--tw-ring-offset-shadow, 0 0 #0000), var(--tw-ring-shadow, 0 0 #0000), var(--tw-shadow)}.shadow-sm{--tw-shadow:0 1px 2px 0 rgb(0 0 0 / 0.05);--tw-shadow-colored:0 1px 2px 0 var(--tw-shadow-color);box-shadow:var(--tw-ring-offset-shadow, 0 0 #0000), var(--tw-ring-shadow, 0 0 #0000), var(--tw-shadow)}.shadow-xl{--tw-shadow:0 20px 25px -5px rgb(0 0 0 / 0.1), 0 8px 10px -6px rgb(0 0 0 / 0.1);--tw-shadow-colored:0 20px 25px -5px var(--tw-shadow-color), 0 8px 10px -6px var(--tw-shadow-color);box-shadow:var(--tw-ring-offset-shadow, 0 0 #0000), var(--tw-ring-shadow, 0 0 #0000), var(--tw-shadow)}.backdrop-blur-sm{--tw-backdrop-blur:blur(4px);-webkit-backdrop-filter:var(--tw-backdrop-blur) var(--tw-backdrop-brightness) var(--tw-backdrop-contrast) var(--tw-backdrop-grayscale) var(--tw-backdrop-hue-rotate) var(--tw-backdrop-invert) var(--tw-backdrop-opacity) var(--tw-backdrop-saturate) var(--tw-backdrop-sepia);backdrop-filter:var(--tw-backdrop-blur) var(--tw-backdrop-brightness) var(--tw-backdrop-contrast) var(--tw-backdrop-grayscale) var(--tw-backdrop-hue-rotate) var(--tw-backdrop-invert) var(--tw-backdrop-opacity) var(--tw-backdrop-saturate) var(--tw-backdrop-sepia)}.hover\:bg-amber-300:hover{--tw-bg-opacity:1;background-color:rgb(252 211 77 / var(--tw-bg-opacity, 1))}.hover\:bg-amber-400:hover{--tw-bg-opacity:1;background-color:rgb(251 191 36 / var(--tw-bg-opacity, 1))}.hover\:bg-emerald-400:hover{--tw-bg-opacity:1;background-color:rgb(52 211 153 / var(--tw-bg-opacity, 1))}.hover\:bg-emerald-500:hover{--tw-bg-opacity:1;background-color:rgb(16 185 129 / var(--tw-bg-opacity, 1))}.hover\:bg-emerald-900:hover{--tw-bg-opacity:1;background-color:rgb(6 78 59 / var(--tw-bg-opacity, 1))}.hover\:bg-indigo-200:hover{--tw-bg-opacity:1;background-color:rgb(199 210 254 / var(--tw-bg-opacity, 1))}.hover\:bg-indigo-500:hover{--tw-bg-opacity:1;background-color:rgb(99 102 241 / var(--tw-bg-opacity, 1))}.hover\:bg-slate-300:hover{--tw-bg-opacity:1;background-color:rgb(203 213 225 / var(--tw-bg-opacity, 1))}.hover\:bg-slate-700:hover{--tw-bg-opacity:1;background-color:rgb(51 65 85 / var(--tw-bg-opacity, 1))}.hover\:bg-slate-800:hover{--tw-bg-opacity:1;background-color:rgb(30 41 59 / var(--tw-bg-opacity, 1))}.hover\:bg-white\/10:hover{background-color:rgb(255 255 255 / 0.1)}.focus\:border-indigo-400:focus{--tw-border-opacity:1;border-color:rgb(129 140 248 / var(--tw-border-opacity, 1))}.focus\:border-indigo-500:focus{--tw-border-opacity:1;border-color:rgb(99 102 241 / var(--tw-border-opacity, 1))}.focus\:outline-none:focus{outline:2px solid transparent;outline-offset:2px}@media (min-width: 640px){.sm\:w-44{width:11rem}.sm\:w-56{width:14rem}.sm\:grid-cols-3{grid-template-columns:repeat(3, minmax(0, 1fr))}.sm\:grid-cols-4{grid-template-columns:repeat(4, minmax(0, 1fr))}.sm\:flex-row{flex-direction:row}.sm\:items-center{align-items:center}.sm\:justify-between{justify-content:space-between}.sm\:self-auto{align-self:auto}.sm\:p-6{padding:1.5rem}.sm\:p-7{padding:1.75rem}.sm\:px-6{padding-left:1.5rem;padding-right:1.5rem}.sm\:text-3xl{font-size:1.875rem;line-height:2.25rem}.sm\:text-base{font-size:1rem;line-height:1.5rem}.sm\:text-lg{font-size:1.125rem;line-height:1.75rem}.sm\:text-sm{font-size:0.875rem;line-height:1.25rem}.sm\:text-xl{font-size:1.25rem;line-height:1.75rem}}@media (min-width: 768px){.md\:grid-cols-4{grid-template-columns:repeat(4, minmax(0, 1fr))}.md\:flex-row{flex-direction:row}.md\:items-center{align-items:center}.md\:justify-between{justify-content:space-between}}@media (min-width: 1024px){.lg\:grid-cols-5{grid-template-columns:repeat(5, minmax(0, 1fr))}.lg\:grid-cols-7{grid-template-columns:repeat(7, minmax(0, 1fr))}}</style></head>
+<body class="min-h-screen flex flex-col">
+  <!-- 파일 자체에 영구 내장되는 인증 학원 데이터 -->
+  <script id="embedded-academies" type="application/json">[{"name":"브레인본원","key":"ACADEMY-KEY-001","activated":true},{"name":"제일학원","key":"제일학원 KEY 1001","activated":true}]</script>
+
+  <!-- 상단 RMS 바 -->
+  <header class="sticky top-0 z-30 bg-slate-950 text-white border-b border-slate-800 px-3 sm:px-6 py-3">
+    <div class="max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-2">
+      <div class="flex items-center gap-2 text-xs sm:text-sm font-semibold">
+        <span class="px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/40">
+          RMS 학원 독자 관리 시스템
+        </span>
+        <span id="topAcademyBadge" class="text-slate-200">브레인본원</span>
+        <span class="text-slate-500">·</span>
+        <span id="topKeyBadge" class="text-indigo-300 font-mono text-xs">ACADEMY-KEY-001</span>
+      </div>
+
+      <div class="flex items-center gap-2">
+        <input id="topKeyInput" type="text" value="ACADEMY-KEY-001" placeholder="인증키 입력" class="bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-slate-100 w-36 sm:w-44 focus:outline-none focus:border-indigo-400">
+        <button type="button" onclick="verifyTopKey()" class="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-xs font-semibold">
+          인증 확인
+        </button>
+        <button type="button" onclick="openRmsModal()" class="px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold">
+          RMS 학원관리
+        </button>
+        <button type="button" onclick="openLmsModal()" class="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold">
+          LMS 성적 센터
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <!-- 히어로 배너 -->
+  <section class="px-3 sm:px-6 pt-4">
+    <div class="max-w-7xl mx-auto hero-gradient rounded-3xl p-5 sm:p-7 text-white shadow-xl space-y-4">
+      <div class="flex flex-col md:flex-row md:items-center md:justify-between gap-3">
+        <div>
+          <h1 class="text-2xl sm:text-3xl font-extrabold tracking-tight flex items-center gap-2">
+            <span>✨</span>
+            <span>Brain Reading Ai Program</span>
+          </h1>
+          <p class="text-xs sm:text-sm text-indigo-100 mt-1">
+            제목별 고유 스토리 50편 · 5단계 통합 학습 · LMS / RMS 연동 시스템
+          </p>
+        </div>
+        <div id="authStatusPill" class="inline-flex items-center gap-2 px-3 py-1.5 rounded-full text-xs font-bold bg-white/15 border border-white/25">인증 완료 · 브레인본원</div>
+      </div>
+
+      <div class="flex flex-wrap items-center gap-2 text-xs sm:text-sm">
+        <label class="flex items-center gap-1.5 bg-white/15 border border-white/20 rounded-xl px-3 py-1.5">
+          <span class="text-indigo-100">학원명</span>
+          <input id="academyInput" value="브레인본원" onchange="updateProfile()" class="bg-transparent text-white font-semibold w-24 focus:outline-none">
+        </label>
+        <span class="text-white/50">/</span>
+        <label class="flex items-center gap-1.5 bg-white/15 border border-white/20 rounded-xl px-3 py-1.5">
+          <span class="text-indigo-100">학년</span>
+          <select id="gradeSelect" onchange="changeGrade(this.value)" class="bg-slate-900/90 text-white font-semibold rounded px-1.5 py-0.5 focus:outline-none">
+            <option value="E3">초등 3</option>
+            <option value="E4">초등 4</option>
+            <option value="E5">초등 5</option>
+            <option value="E6">초등 6</option>
+            <option value="M1">중 1</option>
+            <option value="M2">중 2</option>
+            <option value="M3">중 3</option>
+          </select>
+        </label>
+        <span class="text-white/50">/</span>
+        <label class="flex items-center gap-1.5 bg-white/15 border border-white/20 rounded-xl px-3 py-1.5">
+          <span class="text-indigo-100">이름</span>
+          <input id="studentInput" value="김브레인" onchange="updateProfile()" class="bg-transparent text-white font-semibold w-24 focus:outline-none">
+        </label>
+      </div>
+
+      <div class="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 bg-slate-950/35 border border-white/20 rounded-2xl p-2">
+        <span class="px-3 py-1.5 rounded-xl bg-amber-400 text-slate-950 text-xs font-extrabold shrink-0 text-center">
+          온라인 리딩 학습
+        </span>
+        <input id="onlineUrlInput" type="text" placeholder="온라인 리딩 학습 URL 주소를 붙여넣으세요 (예: https://...)" class="flex-1 bg-white text-slate-900 rounded-xl px-3 py-2 text-xs sm:text-sm focus:outline-none">
+        <button type="button" onclick="openOnlineLearning()" class="px-4 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs sm:text-sm font-extrabold shrink-0">
+          학습 열기
+        </button>
+      </div>
+
+      <div class="flex flex-wrap items-center gap-2">
+        <div class="inline-flex rounded-xl bg-slate-950/40 p-1 border border-white/20">
+          <button id="groupElemBtn" type="button" onclick="setGroup('elementary')" class="px-3 py-1.5 rounded-lg text-xs font-bold bg-cyan-400 text-slate-950">
+            초등 Reading
+          </button>
+          <button id="groupMidBtn" type="button" onclick="setGroup('middle')" class="px-3 py-1.5 rounded-lg text-xs font-bold text-indigo-100 hover:bg-white/10">
+            중등 Reading
+          </button>
+        </div>
+        <div id="heroGradeFolders" class="flex flex-wrap items-center gap-1.5">
+        <button type="button" onclick="changeGrade('E3')" class="px-2.5 py-1 rounded-lg text-xs font-bold border bg-white text-slate-950 border-white">📁 초등 3</button>
+      
+        <button type="button" onclick="changeGrade('E4')" class="px-2.5 py-1 rounded-lg text-xs font-bold border bg-white/10 text-white border-white/20">📁 초등 4</button>
+      
+        <button type="button" onclick="changeGrade('E5')" class="px-2.5 py-1 rounded-lg text-xs font-bold border bg-white/10 text-white border-white/20">📁 초등 5</button>
+      
+        <button type="button" onclick="changeGrade('E6')" class="px-2.5 py-1 rounded-lg text-xs font-bold border bg-white/10 text-white border-white/20">📁 초등 6</button>
+      </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 메인 학습 영역 -->
+  <main class="flex-1 max-w-7xl w-full mx-auto px-3 sm:px-6 py-5 space-y-5">
+    <div id="lockBanner" class="hidden rounded-2xl border border-amber-300 bg-amber-50 p-5 text-slate-800 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+      <div>
+        <div class="text-sm font-extrabold text-amber-900">학원 인증 대기 중</div>
+        <p class="text-xs sm:text-sm text-amber-800 mt-0.5">
+          인증된 학원 및 인증키로 확인되어야 50편 스토리 학습이 활성화됩니다.
+        </p>
+      </div>
+      <button type="button" onclick="openRmsModal()" class="px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold shrink-0">
+        RMS 학원관리 열기
+      </button>
+    </div>
+
+    <section id="storyFolderSection" class="rounded-3xl bg-white border border-slate-200 shadow-sm p-4 sm:p-6 space-y-4">
+      <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+        <div>
+          <h2 id="folderTitle" class="text-base sm:text-lg font-extrabold text-slate-900">📁 초등 3 폴더 · 초등 Reading 지문 목록 (총 50개 고유 스토리)</h2>
+          <p class="text-xs text-slate-500">
+            학년 폴더를 클릭하면 동일한 폴더 구조로 전환되고 제목을 누르면 A~E 학습이 즉시 열립니다.
+          </p>
+        </div>
+        <span id="activeStoryBadge" class="px-3 py-1 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200 text-xs font-bold self-start sm:self-auto">초등 3 폴더 · #1 My Family</span>
+      </div>
+
+      <div id="gradeFolderTabs" class="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2">
+        <button type="button" onclick="changeGrade('E3')" class="p-2.5 rounded-2xl border text-left border-indigo-500 bg-indigo-50 text-indigo-900">
+          <div class="text-xs font-extrabold">📁 초등 3</div>
+          <div class="text-[11px] text-slate-500">50편 스토리</div>
+        </button>
+      
+        <button type="button" onclick="changeGrade('E4')" class="p-2.5 rounded-2xl border text-left border-slate-200 bg-slate-50 text-slate-700">
+          <div class="text-xs font-extrabold">📁 초등 4</div>
+          <div class="text-[11px] text-slate-500">50편 스토리</div>
+        </button>
+      
+        <button type="button" onclick="changeGrade('E5')" class="p-2.5 rounded-2xl border text-left border-slate-200 bg-slate-50 text-slate-700">
+          <div class="text-xs font-extrabold">📁 초등 5</div>
+          <div class="text-[11px] text-slate-500">50편 스토리</div>
+        </button>
+      
+        <button type="button" onclick="changeGrade('E6')" class="p-2.5 rounded-2xl border text-left border-slate-200 bg-slate-50 text-slate-700">
+          <div class="text-xs font-extrabold">📁 초등 6</div>
+          <div class="text-[11px] text-slate-500">50편 스토리</div>
+        </button>
+      
+        <button type="button" onclick="changeGrade('M1')" class="p-2.5 rounded-2xl border text-left border-slate-200 bg-slate-50 text-slate-700">
+          <div class="text-xs font-extrabold">📁 중 1</div>
+          <div class="text-[11px] text-slate-500">50편 스토리</div>
+        </button>
+      
+        <button type="button" onclick="changeGrade('M2')" class="p-2.5 rounded-2xl border text-left border-slate-200 bg-slate-50 text-slate-700">
+          <div class="text-xs font-extrabold">📁 중 2</div>
+          <div class="text-[11px] text-slate-500">50편 스토리</div>
+        </button>
+      
+        <button type="button" onclick="changeGrade('M3')" class="p-2.5 rounded-2xl border text-left border-slate-200 bg-slate-50 text-slate-700">
+          <div class="text-xs font-extrabold">📁 중 3</div>
+          <div class="text-[11px] text-slate-500">50편 스토리</div>
+        </button>
+      </div>
+      <div id="storyGrid" class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-2 max-h-72 overflow-y-auto pr-1">
+        <button type="button" onclick="selectStory(0)" class="px-3 py-2 rounded-xl text-xs font-semibold text-left border truncate bg-indigo-600 text-white border-indigo-600">1. My Family</button>
+      
+        <button type="button" onclick="selectStory(1)" class="px-3 py-2 rounded-xl text-xs font-semibold text-left border truncate bg-white text-slate-700 border-slate-200">2. My Best Friend</button>
+      
+        <button type="button" onclick="selectStory(2)" class="px-3 py-2 rounded-xl text-xs font-semibold text-left border truncate bg-white text-slate-700 border-slate-200">3. My School</button>
+      
+        <button type="button" onclick="selectStory(3)" class="px-3 py-2 rounded-xl text-xs font-semibold text-left border truncate bg-white text-slate-700 border-slate-200">4. My Classroom</button>
+      
+        <button type="button" onclick="selectStory(4)" class="px-3 py-2 rounded-xl text-xs font-semibold text-left border truncate bg-white text-slate-700 border-slate-200">5. My Teacher</button>
+      
+        <button type="button" onclick="selectStory(5)" class="px-3 py-2 rounded-xl text-xs font-semibold text-left border truncate bg-white text-slate-700 border-slate-200">6. My Room</button>
+      
+        <button type="button" onclick="selectStory(6)" class="px-3 py-2 rounded-xl text-xs font-semibold text-left border truncate bg-white text-slate-700 border-slate-200">7. My House</button>
+      
+        <button type="button" onclick="selectStory(7)" class="px-3 py-2 rounded-xl text-xs font-semibold text-left border truncate bg-white text-slate-700 border-slate-200">8. My Favorite Food</button>
+      
+        <button type="button" onclick="selectStory(8)" class="px-3 py-2 rounded-xl text-xs font-semibold text-left border truncate bg-white text-slate-700 border-slate-200">9. My Favorite Fruit</button>
+      
+        <button type="button" onclick="selectStory(9)" class="px-3 py-2 rounded-xl text-xs font-semibold text-left border truncate bg-white text-slate-700 border-slate-200">10. My Favorite Pet</button>
+      
+        <button type="button" onclick="selectStory(10)" class="px-3 py-2 rounded-xl text-xs font-semibold text-left border truncate bg-white text-slate-700 border-slate-200">11. My Toy</button>
+      
+        <button type="button" onclick="selectStory(11)" class="px-3 py-2 rounded-xl text-xs font-semibold text-left border truncate bg-white text-slate-700 border-slate-200">12. My Favorite Season</button>
+      
+        <button type="button" onclick="selectStory(12)" class="px-3 py-2 rounded-xl text-xs font-semibold text-left border truncate bg-white text-slate-700 border-slate-200">13. My Favorite Sport</button>
+      
+        <button type="button" onclick="selectStory(13)" class="px-3 py-2 rounded-xl text-xs font-semibold text-left border truncate bg-white text-slate-700 border-slate-200">14. My Birthday</button>
+      
+        <button type="button" onclick="selectStory(14)" class="px-3 py-2 rounded-xl text-xs font-semibold text-left border truncate bg-white text-slate-700 border-slate-200">15. My Morning Activities</button>
+      
+        <button type="button" onclick="selectStory(15)" class="px-3 py-2 rounded-xl text-xs font-semibold text-left border truncate bg-white text-slate-700 border-slate-200">16. My Daily Life</button>
+      
+        <button type="button" onclick="selectStory(16)" class="px-3 py-2 rounded-xl text-xs font-semibold text-left border truncate bg-white text-slate-700 border-slate-200">17. My Weekend</button>
+      
+        <button type="button" onclick="selectStory(17)" class="px-3 py-2 rounded-xl text-xs font-semibold text-left border truncate bg-white text-slate-700 border-slate-200">18. My Hobby</button>
+      
+        <button type="button" onclick="selectStory(18)" class="px-3 py-2 rounded-xl text-xs font-semibold text-left border truncate bg-white text-slate-700 border-slate-200">19. My Dream</button>
+      
+        <button type="button" onclick="selectStory(19)" class="px-3 py-2 rounded-xl text-xs font-semibold text-left border truncate bg-white text-slate-700 border-slate-200">20. A Sunny Day</button>
+      
+        <button type="button" onclick="selectStory(20)" class="px-3 py-2 rounded-xl text-xs font-semibold text-left border truncate bg-white text-slate-700 border-slate-200">21. A Rainy Day</button>
+      
+        <button type="button" onclick="selectStory(21)" class="px-3 py-2 rounded-xl text-xs font-semibold text-left border truncate bg-white text-slate-700 border-slate-200">22. A Snowy Day</button>
+      
+        <button type="button" onclick="selectStory(22)" class="px-3 py-2 rounded-xl text-xs font-semibold text-left border truncate bg-white text-slate-700 border-slate-200">23. My Favorite Weather</button>
+      
+        <button type="button" onclick="selectStory(23)" class="px-3 py-2 rounded-xl text-xs font-semibold text-left border truncate bg-white text-slate-700 border-slate-200">24. At the Park</button>
+      
+        <button type="button" onclick="selectStory(24)" class="px-3 py-2 rounded-xl text-xs font-semibold text-left border truncate bg-white text-slate-700 border-slate-200">25. At the Zoo</button>
+      
+        <button type="button" onclick="selectStory(25)" class="px-3 py-2 rounded-xl text-xs font-semibold text-left border truncate bg-white text-slate-700 border-slate-200">26. At the Beach</button>
+      
+        <button type="button" onclick="selectStory(26)" class="px-3 py-2 rounded-xl text-xs font-semibold text-left border truncate bg-white text-slate-700 border-slate-200">27. At the Library</button>
+      
+        <button type="button" onclick="selectStory(27)" class="px-3 py-2 rounded-xl text-xs font-semibold text-left border truncate bg-white text-slate-700 border-slate-200">28. Going on a Picnic</button>
+      
+        <button type="button" onclick="selectStory(28)" class="px-3 py-2 rounded-xl text-xs font-semibold text-left border truncate bg-white text-slate-700 border-slate-200">29. My School Bag</button>
+      
+        <button type="button" onclick="selectStory(29)" class="px-3 py-2 rounded-xl text-xs font-semibold text-left border truncate bg-white text-slate-700 border-slate-200">30. My Favorite Clothes</button>
+      
+        <button type="button" onclick="selectStory(30)" class="px-3 py-2 rounded-xl text-xs font-semibold text-left border truncate bg-white text-slate-700 border-slate-200">31. My Family Trip</button>
+      
+        <button type="button" onclick="selectStory(31)" class="px-3 py-2 rounded-xl text-xs font-semibold text-left border truncate bg-white text-slate-700 border-slate-200">32. A Day with My Friend</button>
+      
+        <button type="button" onclick="selectStory(32)" class="px-3 py-2 rounded-xl text-xs font-semibold text-left border truncate bg-white text-slate-700 border-slate-200">33. Helping My Mother</button>
+      
+        <button type="button" onclick="selectStory(33)" class="px-3 py-2 rounded-xl text-xs font-semibold text-left border truncate bg-white text-slate-700 border-slate-200">34. A Funny Day</button>
+      
+        <button type="button" onclick="selectStory(34)" class="px-3 py-2 rounded-xl text-xs font-semibold text-left border truncate bg-white text-slate-700 border-slate-200">35. A Happy Day</button>
+      
+        <button type="button" onclick="selectStory(35)" class="px-3 py-2 rounded-xl text-xs font-semibold text-left border truncate bg-white text-slate-700 border-slate-200">36. A Special Gift</button>
+      
+        <button type="button" onclick="selectStory(36)" class="px-3 py-2 rounded-xl text-xs font-semibold text-left border truncate bg-white text-slate-700 border-slate-200">37. My New Friend</button>
+      
+        <button type="button" onclick="selectStory(37)" class="px-3 py-2 rounded-xl text-xs font-semibold text-left border truncate bg-white text-slate-700 border-slate-200">38. Things I Can Do</button>
+      
+        <button type="button" onclick="selectStory(38)" class="px-3 py-2 rounded-xl text-xs font-semibold text-left border truncate bg-white text-slate-700 border-slate-200">39. Things I Like</button>
+      
+        <button type="button" onclick="selectStory(39)" class="px-3 py-2 rounded-xl text-xs font-semibold text-left border truncate bg-white text-slate-700 border-slate-200">40. Things I Don't Like</button>
+      
+        <button type="button" onclick="selectStory(40)" class="px-3 py-2 rounded-xl text-xs font-semibold text-left border truncate bg-white text-slate-700 border-slate-200">41. My Favorite Drink</button>
+      
+        <button type="button" onclick="selectStory(41)" class="px-3 py-2 rounded-xl text-xs font-semibold text-left border truncate bg-white text-slate-700 border-slate-200">42. My Favorite Snack</button>
+      
+        <button type="button" onclick="selectStory(42)" class="px-3 py-2 rounded-xl text-xs font-semibold text-left border truncate bg-white text-slate-700 border-slate-200">43. A Beautiful Flower</button>
+      
+        <button type="button" onclick="selectStory(43)" class="px-3 py-2 rounded-xl text-xs font-semibold text-left border truncate bg-white text-slate-700 border-slate-200">44. My Favorite Flower</button>
+      
+        <button type="button" onclick="selectStory(44)" class="px-3 py-2 rounded-xl text-xs font-semibold text-left border truncate bg-white text-slate-700 border-slate-200">45. My Favorite Place to Play</button>
+      
+        <button type="button" onclick="selectStory(45)" class="px-3 py-2 rounded-xl text-xs font-semibold text-left border truncate bg-white text-slate-700 border-slate-200">46. What I Do After School</button>
+      
+        <button type="button" onclick="selectStory(46)" class="px-3 py-2 rounded-xl text-xs font-semibold text-left border truncate bg-white text-slate-700 border-slate-200">47. My Sunday</button>
+      
+        <button type="button" onclick="selectStory(47)" class="px-3 py-2 rounded-xl text-xs font-semibold text-left border truncate bg-white text-slate-700 border-slate-200">48. My Summer Vacation</button>
+      
+        <button type="button" onclick="selectStory(48)" class="px-3 py-2 rounded-xl text-xs font-semibold text-left border truncate bg-white text-slate-700 border-slate-200">49. My Winter Vacation</button>
+      
+        <button type="button" onclick="selectStory(49)" class="px-3 py-2 rounded-xl text-xs font-semibold text-left border truncate bg-white text-slate-700 border-slate-200">50. What Makes Me Happy</button>
+      </div>
+    </section>
+
+    <section id="studySection" class="rounded-3xl bg-white border border-slate-200 shadow-sm p-4 sm:p-6 space-y-4">
+      <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 border-b border-slate-100 pb-4">
+        <div>
+          <div id="studyMeta" class="text-xs font-bold text-indigo-600">A Reading Passage · [초등 3] My Family</div>
+          <h3 id="studyHeading" class="text-lg sm:text-xl font-extrabold text-slate-900">1. My Family</h3>
+        </div>
+        <div class="flex flex-wrap items-center gap-2">
+          <span class="px-3 py-1 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 text-xs font-bold">
+            점수 <span id="scoreText">0/8</span>
+          </span>
+          <button type="button" onclick="gradeAllSentences()" class="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold">
+            일괄 채점
+          </button>
+          <button type="button" onclick="speakAll()" class="px-3 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold">
+            전체 듣기
+          </button>
+          <button type="button" onclick="stopSpeak()" class="px-3 py-1.5 rounded-xl bg-slate-200 hover:bg-slate-300 text-slate-800 text-xs font-bold">
+            정지
+          </button>
+        </div>
+      </div>
+
+      <div id="stageTabs" class="flex flex-wrap gap-2">
+        <button type="button" onclick="setStage('A')" class="px-3.5 py-1.5 rounded-xl text-xs font-extrabold border bg-slate-900 text-white border-slate-900">A 단계</button>
+      
+        <button type="button" onclick="setStage('B')" class="px-3.5 py-1.5 rounded-xl text-xs font-extrabold border bg-slate-100 text-slate-700 border-slate-200">B 단계</button>
+      
+        <button type="button" onclick="setStage('C')" class="px-3.5 py-1.5 rounded-xl text-xs font-extrabold border bg-slate-100 text-slate-700 border-slate-200">C 단계</button>
+      
+        <button type="button" onclick="setStage('D')" class="px-3.5 py-1.5 rounded-xl text-xs font-extrabold border bg-slate-100 text-slate-700 border-slate-200">D 단계</button>
+      
+        <button type="button" onclick="setStage('E')" class="px-3.5 py-1.5 rounded-xl text-xs font-extrabold border bg-slate-100 text-slate-700 border-slate-200">E 단계</button>
+      </div>
+      <div id="stageContent" class="space-y-2.5">
+        <div class="rounded-2xl bg-slate-50 border border-slate-200 p-4 space-y-1.5">
+          <p class="text-sm sm:text-base font-semibold text-slate-900">I have a family. My dad is kind. He is a teacher. My mom cooks well. She makes good food. I have a sister. She is very cute. I love my family.</p>
+          <p class="text-xs sm:text-sm text-slate-600">내게 가족이 있어요. 우리 아빠는 친절해요. 아빠는 선생님이에요. 우리 엄마는 요리를 잘해요. 엄마는 맛있는 음식을 만들어요. 내게 여동생이 있어요. 여동생은 아주 귀여워요. 나는 내 가족을 사랑해요.</p>
+        </div>
+        
+          <div class="rounded-2xl border border-slate-200 p-3 flex flex-col sm:flex-row sm:items-center gap-2.5">
+            <div class="sm:w-56 text-sm font-bold text-slate-900">1. I have a family.</div>
+            <input value="" onchange="setAnswer(0, this.value)" placeholder="1번 문장 의미 입력" class="flex-1 rounded-xl border border-slate-300 px-3 py-2 text-xs sm:text-sm">
+            <button type="button" onclick="toggleCheck(0)" class="px-3 py-2 rounded-xl text-xs font-bold bg-slate-900 text-white">
+              체크
+            </button>
+          </div>
+        
+          <div class="rounded-2xl border border-slate-200 p-3 flex flex-col sm:flex-row sm:items-center gap-2.5">
+            <div class="sm:w-56 text-sm font-bold text-slate-900">2. My dad is kind.</div>
+            <input value="" onchange="setAnswer(1, this.value)" placeholder="2번 문장 의미 입력" class="flex-1 rounded-xl border border-slate-300 px-3 py-2 text-xs sm:text-sm">
+            <button type="button" onclick="toggleCheck(1)" class="px-3 py-2 rounded-xl text-xs font-bold bg-slate-900 text-white">
+              체크
+            </button>
+          </div>
+        
+          <div class="rounded-2xl border border-slate-200 p-3 flex flex-col sm:flex-row sm:items-center gap-2.5">
+            <div class="sm:w-56 text-sm font-bold text-slate-900">3. He is a teacher.</div>
+            <input value="" onchange="setAnswer(2, this.value)" placeholder="3번 문장 의미 입력" class="flex-1 rounded-xl border border-slate-300 px-3 py-2 text-xs sm:text-sm">
+            <button type="button" onclick="toggleCheck(2)" class="px-3 py-2 rounded-xl text-xs font-bold bg-slate-900 text-white">
+              체크
+            </button>
+          </div>
+        
+          <div class="rounded-2xl border border-slate-200 p-3 flex flex-col sm:flex-row sm:items-center gap-2.5">
+            <div class="sm:w-56 text-sm font-bold text-slate-900">4. My mom cooks well.</div>
+            <input value="" onchange="setAnswer(3, this.value)" placeholder="4번 문장 의미 입력" class="flex-1 rounded-xl border border-slate-300 px-3 py-2 text-xs sm:text-sm">
+            <button type="button" onclick="toggleCheck(3)" class="px-3 py-2 rounded-xl text-xs font-bold bg-slate-900 text-white">
+              체크
+            </button>
+          </div>
+        
+          <div class="rounded-2xl border border-slate-200 p-3 flex flex-col sm:flex-row sm:items-center gap-2.5">
+            <div class="sm:w-56 text-sm font-bold text-slate-900">5. She makes good food.</div>
+            <input value="" onchange="setAnswer(4, this.value)" placeholder="5번 문장 의미 입력" class="flex-1 rounded-xl border border-slate-300 px-3 py-2 text-xs sm:text-sm">
+            <button type="button" onclick="toggleCheck(4)" class="px-3 py-2 rounded-xl text-xs font-bold bg-slate-900 text-white">
+              체크
+            </button>
+          </div>
+        
+          <div class="rounded-2xl border border-slate-200 p-3 flex flex-col sm:flex-row sm:items-center gap-2.5">
+            <div class="sm:w-56 text-sm font-bold text-slate-900">6. I have a sister.</div>
+            <input value="" onchange="setAnswer(5, this.value)" placeholder="6번 문장 의미 입력" class="flex-1 rounded-xl border border-slate-300 px-3 py-2 text-xs sm:text-sm">
+            <button type="button" onclick="toggleCheck(5)" class="px-3 py-2 rounded-xl text-xs font-bold bg-slate-900 text-white">
+              체크
+            </button>
+          </div>
+        
+          <div class="rounded-2xl border border-slate-200 p-3 flex flex-col sm:flex-row sm:items-center gap-2.5">
+            <div class="sm:w-56 text-sm font-bold text-slate-900">7. She is very cute.</div>
+            <input value="" onchange="setAnswer(6, this.value)" placeholder="7번 문장 의미 입력" class="flex-1 rounded-xl border border-slate-300 px-3 py-2 text-xs sm:text-sm">
+            <button type="button" onclick="toggleCheck(6)" class="px-3 py-2 rounded-xl text-xs font-bold bg-slate-900 text-white">
+              체크
+            </button>
+          </div>
+        
+          <div class="rounded-2xl border border-slate-200 p-3 flex flex-col sm:flex-row sm:items-center gap-2.5">
+            <div class="sm:w-56 text-sm font-bold text-slate-900">8. I love my family.</div>
+            <input value="" onchange="setAnswer(7, this.value)" placeholder="8번 문장 의미 입력" class="flex-1 rounded-xl border border-slate-300 px-3 py-2 text-xs sm:text-sm">
+            <button type="button" onclick="toggleCheck(7)" class="px-3 py-2 rounded-xl text-xs font-bold bg-slate-900 text-white">
+              체크
+            </button>
+          </div>
+        
+      </div>
+    </section>
+  </main>
+
+  <!-- LMS 성적 센터 모달 (학습자/현재 학원 성적만 노출) -->
+  <div id="lmsModal" class="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-sm hidden items-center justify-center p-3 sm:p-6" onclick="handleLmsBackdropClick(event)" style="display: none;">
+    <div class="bg-white text-slate-900 rounded-3xl max-w-3xl w-full max-h-[90vh] overflow-hidden shadow-2xl border border-slate-200 flex flex-col">
+      <div class="bg-emerald-700 text-white px-5 py-4 flex items-center justify-between gap-3 no-print">
+        <div>
+          <h2 class="text-base sm:text-lg font-extrabold">LMS 성적 센터</h2>
+          <p class="text-xs text-emerald-100">현재 접속한 학원·학습자의 성적 이력 및 PDF 리포트 출력</p>
+        </div>
+        <div class="flex items-center gap-2">
+          <button type="button" onclick="printLmsPdfReport()" class="px-3 py-1.5 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-extrabold">
+            PDF 리포트 생성·인쇄
+          </button>
+          <button type="button" onclick="closeLmsModal()" class="px-3 py-1.5 rounded-xl bg-white text-emerald-900 text-xs font-extrabold">
+            학습 화면 보기
+          </button>
+          <button type="button" onclick="closeLmsModal()" aria-label="닫기" class="w-8 h-8 rounded-xl bg-emerald-800 hover:bg-emerald-900 text-white font-bold">
+            ✕
+          </button>
+        </div>
+      </div>
+
+      <div id="lmsPrintArea" class="p-5 overflow-y-auto space-y-4">
+        <div class="flex flex-wrap items-start justify-between gap-3 border-b border-slate-200 pb-3">
+          <div>
+            <div class="text-[11px] font-bold text-emerald-700 uppercase tracking-wider">Brain Reading Ai Program · LMS Report</div>
+            <h3 id="lmsReportTitle" class="text-lg font-extrabold text-slate-900 mt-0.5">김브레인 학습 리포트</h3>
+            <p id="lmsReportMeta" class="text-xs text-slate-500 mt-0.5">학원명: 브레인본원 · 학습자: 김브레인 · 출력일: 2026. 12. 24.</p>
+          </div>
+          <span class="px-3 py-1 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 text-xs font-bold">
+            PDF 인쇄용 공식 리포트
+          </span>
+        </div>
+
+        <div class="rounded-2xl border border-slate-200 bg-slate-50 p-4 space-y-3">
+          <h4 class="text-sm font-extrabold text-slate-900">현재 학습자 성적 요약</h4>
+          <div class="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
+            <div class="rounded-xl bg-white border border-slate-200 p-3">
+              <div class="text-slate-500">학원명</div>
+              <div id="lmsAcademy" class="text-sm font-extrabold text-slate-900 mt-0.5">브레인본원</div>
+            </div>
+            <div class="rounded-xl bg-white border border-slate-200 p-3">
+              <div class="text-slate-500">학습자</div>
+              <div id="lmsStudent" class="text-sm font-extrabold text-slate-900 mt-0.5">김브레인</div>
+            </div>
+            <div class="rounded-xl bg-white border border-slate-200 p-3">
+              <div class="text-slate-500">현재 지문</div>
+              <div id="lmsStory" class="text-sm font-extrabold text-indigo-700 mt-0.5">#1 My Family</div>
+            </div>
+            <div class="rounded-xl bg-white border border-slate-200 p-3">
+              <div class="text-slate-500">의미 체크</div>
+              <div id="lmsScore" class="text-sm font-extrabold text-emerald-700 mt-0.5">0 / 8</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="rounded-2xl border border-slate-200 bg-white p-4 space-y-3">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <h4 class="text-sm font-extrabold text-slate-900">학습 이력 (학원 내 완료/채점 기록)</h4>
+            <div class="flex items-center gap-1.5 no-print">
+              <button type="button" onclick="recordCurrentStudyHistory()" class="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold">
+                현재 점수 이력 저장
+              </button>
+              <button type="button" onclick="printLmsPdfReport()" class="px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold">
+                이름 부착 PDF 인쇄
+              </button>
+            </div>
+          </div>
+          <div class="overflow-x-auto">
+            <table class="w-full text-xs text-left border-collapse">
+              <thead>
+                <tr class="border-b border-slate-200 text-slate-500 bg-slate-50">
+                  <th class="py-2 px-2.5 font-bold">일시</th>
+                  <th class="py-2 px-2.5 font-bold">학습자</th>
+                  <th class="py-2 px-2.5 font-bold">학년/지문</th>
+                  <th class="py-2 px-2.5 font-bold">단계</th>
+                  <th class="py-2 px-2.5 font-bold text-right">점수</th>
+                </tr>
+              </thead>
+              <tbody id="lmsHistoryTableBody" class="divide-y divide-slate-100">
+            <tr>
+              <td colspan="5" class="py-4 px-2.5 text-center text-slate-400">
+                아직 저장된 학습 이력이 없습니다. <strong>일괄 채점</strong> 또는 <strong>현재 점수 이력 저장</strong>을 눌러 기록하세요.
+              </td>
+            </tr>
+          </tbody>
+            </table>
+          </div>
+          <p class="text-[11px] text-slate-500 no-print">
+            ※ <strong>PDF 리포트 생성·인쇄</strong> 클릭 시 파일명(문서 제목)에 학습자 이름이 자동 부착되며, 인쇄 창에서 <strong>PDF로 저장</strong>을 선택할 수 있습니다.
+          </p>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- RMS 학원관리 모달 (관리자 전용 비밀유지 분리 박스) -->
+  <div id="rmsModal" class="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-sm flex items-center justify-center p-3 sm:p-6" onclick="handleRmsBackdropClick(event)" style="display: flex;">
+    <div class="bg-white text-slate-900 rounded-3xl max-w-4xl w-full max-h-[90vh] overflow-hidden shadow-2xl border border-slate-200 flex flex-col">
+      <div class="bg-slate-900 text-white px-5 py-4 flex items-center justify-between gap-3">
+        <div>
+          <h2 class="text-base sm:text-lg font-extrabold">RMS 학원관리 (관리자 전용)</h2>
+          <p class="text-xs text-slate-400">비밀유지를 위해 LMS와 완전히 분리된 학원·인증키 관리 박스입니다.</p>
+        </div>
+        <div class="flex items-center gap-2">
+          <button type="button" onclick="closeRmsModal()" class="px-3 py-1.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-extrabold">
+            창 닫기
+          </button>
+          <button type="button" onclick="closeRmsModal()" aria-label="닫기" class="w-8 h-8 rounded-xl bg-slate-800 hover:bg-slate-700 text-white font-bold">
+            ✕
+          </button>
+        </div>
+      </div>
+
+      <div class="p-4 sm:p-6 overflow-y-auto space-y-4">
+        <div class="rounded-2xl border border-slate-200 bg-slate-50 p-4 space-y-3">
+          <div class="flex items-center justify-between">
+            <h3 class="text-sm font-extrabold text-slate-900">관리자 인증</h3>
+            <span id="adminLockBadge" class="text-xs font-bold px-2.5 py-0.5 rounded-full bg-emerald-100 text-emerald-700">해제됨</span>
+          </div>
+
+          <div id="adminLockPanel" class="flex flex-col sm:flex-row gap-2 hidden">
+            <input id="adminPwInput" type="password" placeholder="관리자 비밀번호 입력" class="flex-1 rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm focus:outline-none focus:border-indigo-500">
+            <button type="button" onclick="unlockAdmin()" class="px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold">
+              잠금 해제
+            </button>
+          </div>
+
+          <div id="adminToolsPanel" class="space-y-3 pt-1">
+            <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
+              <input id="newAcademyName" type="text" placeholder="학원명 (예: 브레인본원)" class="rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs">
+              <input id="newManualKey" type="text" placeholder="인증키 직접 입력 (선택)" class="rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-mono">
+              <div class="flex gap-1.5">
+                <button type="button" onclick="issueKey(false)" class="flex-1 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold px-2 py-2">
+                  자동 발행
+                </button>
+                <button type="button" onclick="issueKey(true)" class="flex-1 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold px-2 py-2">
+                  수동 발행
+                </button>
+              </div>
+            </div>
+
+            <div class="flex flex-wrap gap-2">
+              <button type="button" onclick="downloadSelfContainedHtml()" class="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-extrabold">
+                인증 내장 HTML 저장 (완전 영구)
+              </button>
+              <button type="button" onclick="exportAcademiesJson()" class="px-3 py-1.5 rounded-xl bg-slate-800 text-white text-xs font-semibold">
+                목록 백업(JSON)
+              </button>
+              <label class="px-3 py-1.5 rounded-xl bg-slate-200 hover:bg-slate-300 text-slate-800 text-xs font-semibold cursor-pointer">
+                목록 복원(JSON)
+                <input type="file" accept="application/json" onchange="importAcademiesJson(event)" class="hidden">
+              </label>
+              <button type="button" onclick="copyVaultShareLink()" class="px-3 py-1.5 rounded-xl bg-indigo-100 hover:bg-indigo-200 text-indigo-900 text-xs font-semibold">
+                영구 링크 복사
+              </button>
+              <button type="button" onclick="lockAdmin()" class="px-3 py-1.5 rounded-xl border border-slate-300 text-slate-700 text-xs font-semibold">
+                다시 잠금
+              </button>
+            </div>
+            <div id="storageHealthBadge" class="text-[11px] text-slate-500">영구 저장됨 · 등록 학원 2곳 (localStorage + 파일 내장 가능)</div>
+          </div>
+
+          <div id="rmsMsg" class="text-xs font-semibold text-indigo-700">관리자 인증이 완료되었습니다.</div>
+        </div>
+
+        <div id="academyListPanel" class="rounded-2xl border border-slate-200 bg-white p-4 space-y-2.5">
+          <h4 class="text-xs font-extrabold text-slate-700 uppercase tracking-wider">등록된 학원 목록</h4>
+          <div id="academyList" class="space-y-2 max-h-60 overflow-y-auto pr-1">
+        <div class="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div>
+            <div class="font-extrabold text-slate-900">브레인본원</div>
+            <div class="font-mono text-[11px] text-indigo-700">ACADEMY-KEY-001</div>
+          </div>
+          <div class="flex items-center gap-1.5">
+            <button type="button" onclick="applyAcademyKey('ACADEMY-KEY-001', '브레인본원')" class="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-bold">적용</button>
+            <button type="button" onclick="toggleAcademy(0)" class="px-2.5 py-1 rounded-lg font-bold bg-emerald-600 text-white">활성</button>
+          </div>
+        </div>
+      
+        <div class="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div>
+            <div class="font-extrabold text-slate-900">제일학원</div>
+            <div class="font-mono text-[11px] text-indigo-700">제일학원 KEY 1001</div>
+          </div>
+          <div class="flex items-center gap-1.5">
+            <button type="button" onclick="applyAcademyKey('제일학원 KEY 1001', '제일학원')" class="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-bold">적용</button>
+            <button type="button" onclick="toggleAcademy(1)" class="px-2.5 py-1 rounded-lg font-bold bg-emerald-600 text-white">활성</button>
+          </div>
+        </div>
+      </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const ADMIN_SECRET = "3649";
+    const VAULT_KEY = "brain_reading_verified_academies_v1";
+    const STATE_KEY = "brain_reading_app_state_v1";
+    const VAULT_HASH_PREFIX = "#vault=";
+    const GRADES = [
+      { id: "E3", label: "초등 3", code: "E3", group: "elementary" },
+      { id: "E4", label: "초등 4", code: "E4", group: "elementary" },
+      { id: "E5", label: "초등 5", code: "E5", group: "elementary" },
+      { id: "E6", label: "초등 6", code: "E6", group: "elementary" },
+      { id: "M1", label: "중 1", code: "M1", group: "middle" },
+      { id: "M2", label: "중 2", code: "M2", group: "middle" },
+      { id: "M3", label: "중 3", code: "M3", group: "middle" },
+    ];
+    const STORY_TITLES = [
+      "My Family", "My Best Friend", "My School", "My Classroom", "My Teacher",
+      "My Room", "My House", "My Favorite Food", "My Favorite Fruit", "My Favorite Pet",
+      "My Toy", "My Favorite Season", "My Favorite Sport", "My Birthday", "My Morning Activities",
+      "My Daily Life", "My Weekend", "My Hobby", "My Dream", "A Sunny Day",
+      "A Rainy Day", "A Snowy Day", "My Favorite Weather", "At the Park", "At the Zoo",
+      "At the Beach", "At the Library", "Going on a Picnic", "My School Bag", "My Favorite Clothes",
+      "My Family Trip", "A Day with My Friend", "Helping My Mother", "A Funny Day", "A Happy Day",
+      "A Special Gift", "My New Friend", "Things I Can Do", "Things I Like", "Things I Don't Like",
+      "My Favorite Drink", "My Favorite Snack", "A Beautiful Flower", "My Favorite Flower", "My Favorite Place to Play",
+      "What I Do After School", "My Sunday", "My Summer Vacation", "My Winter Vacation", "What Makes Me Happy",
+    ];
+
+    const state = {
+      academy: "브레인본원",
+      activeKey: "ACADEMY-KEY-001",
+      gradeId: "E3",
+      groupFilter: "elementary",
+      studentName: "김브레인",
+      storyIndex: 0,
+      stageTab: "A",
+      onlineUrl: "",
+      adminUnlocked: false,
+      showLmsModal: false,
+      showRmsModal: true,
+      answers: {},
+      checkedMap: {},
+      history: [],
+      academies: [
+        { name: "브레인본원", key: "ACADEMY-KEY-001", activated: true },
+        { name: "제일학원", key: "제일학원 KEY 1001", activated: true },
+      ],
+    };
+
+    function encodeVault(list) {
+      try {
+        const bytes = new TextEncoder().encode(JSON.stringify(list));
+        let bin = "";
+        for (let i = 0; i < bytes.length; i += 1) bin += String.fromCharCode(bytes[i]);
+        return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+      } catch {
+        return "";
+      }
+    }
+
+    function decodeVault(encoded) {
+      try {
+        const norm = String(encoded || "").replace(/-/g, "+").replace(/_/g, "/");
+        const pad = norm + "=".repeat((4 - (norm.length % 4)) % 4);
+        const bin = atob(pad);
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
+        return JSON.parse(new TextDecoder().decode(bytes));
+      } catch {
+        return [];
+      }
+    }
+
+    function normalizeList(list) {
+      if (!Array.isArray(list)) return [];
+      const map = new Map();
+      for (const item of list) {
+        if (!item || !item.key) continue;
+        const key = String(item.key).trim().toUpperCase();
+        if (!key) continue;
+        map.set(key, {
+          name: String(item.name || "인증학원").trim() || "인증학원",
+          key,
+          activated: item.activated !== false,
+        });
+      }
+      return Array.from(map.values());
+    }
+
+    function mergeList(base, incoming) {
+      const map = new Map();
+      for (const item of normalizeList(base)) map.set(item.key, item);
+      for (const item of normalizeList(incoming)) map.set(item.key, item);
+      return Array.from(map.values());
+    }
+
+    function readEmbeddedAcademies() {
+      try {
+        const el = document.getElementById("embedded-academies");
+        if (!el) return [];
+        const parsed = JSON.parse(el.textContent || "[]");
+        return normalizeList(parsed);
+      } catch {
+        return [];
+      }
+    }
+
+    function loadState() {
+      const embedded = readEmbeddedAcademies();
+      let merged = embedded.length ? embedded : state.academies;
+
+      try {
+        const hash = window.location.hash || "";
+        if (hash.startsWith(VAULT_HASH_PREFIX)) {
+          merged = mergeList(merged, decodeVault(hash.slice(VAULT_HASH_PREFIX.length)));
+        }
+      } catch {}
+
+      try {
+        const vRaw = localStorage.getItem(VAULT_KEY);
+        if (vRaw) merged = mergeList(merged, JSON.parse(vRaw));
+      } catch {}
+
+      state.academies = normalizeList(merged);
+      if (!state.academies.length) {
+        state.academies = [
+          { name: "브레인본원", key: "ACADEMY-KEY-001", activated: true },
+          { name: "제일학원", key: "제일학원 KEY 1001", activated: true },
+        ];
+      }
+
+      try {
+        const sRaw = localStorage.getItem(STATE_KEY);
+        if (sRaw) {
+          const parsed = JSON.parse(sRaw);
+          Object.assign(state, parsed, {
+            academies: state.academies,
+            adminUnlocked: false,
+            showLmsModal: false,
+            showRmsModal: true,
+          });
+        }
+      } catch {}
+
+      const verified = state.academies.find((a) => a.activated && a.key === state.activeKey)
+        || state.academies.find((a) => a.activated);
+      if (verified) {
+        state.academy = verified.name;
+        state.activeKey = verified.key;
+      }
+    }
+
+    function saveState() {
+      const cleanVault = normalizeList(state.academies);
+      state.academies = cleanVault;
+
+      const embeddedEl = document.getElementById("embedded-academies");
+      if (embeddedEl) {
+        embeddedEl.textContent = JSON.stringify(cleanVault);
+      }
+
+      let ok = false;
+      try {
+        localStorage.setItem(VAULT_KEY, JSON.stringify(cleanVault));
+        localStorage.setItem(STATE_KEY, JSON.stringify({
+          academy: state.academy,
+          activeKey: state.activeKey,
+          gradeId: state.gradeId,
+          groupFilter: state.groupFilter,
+          studentName: state.studentName,
+          storyIndex: state.storyIndex,
+          stageTab: state.stageTab,
+          onlineUrl: state.onlineUrl,
+          answers: state.answers,
+          checkedMap: state.checkedMap,
+          history: state.history,
+        }));
+        ok = true;
+      } catch {
+        ok = false;
+      }
+
+      const badge = document.getElementById("storageHealthBadge");
+      if (badge) {
+        badge.textContent = ok
+          ? `영구 저장됨 · 등록 학원 ${cleanVault.length}곳 (localStorage + 파일 내장 가능)`
+          : "브라우저 저장소 차단됨 · [인증 내장 HTML 저장]을 눌러 파일 자체에 저장하세요.";
+      }
+      return ok;
+    }
+
+    function downloadSelfContainedHtml() {
+      saveState();
+      const safeJson = JSON.stringify(normalizeList(state.academies)).replace(/<\//g, "<\\/");
+      const clone = document.documentElement.cloneNode(true);
+      const embedded = clone.querySelector("#embedded-academies");
+      if (embedded) embedded.textContent = safeJson;
+      const html = "<!DOCTYPE html>\n" + clone.outerHTML;
+      const blob = new Blob([html], { type: "text/html;charset=utf-8" });
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = "brain-reading-app.html";
+      a.click();
+      document.getElementById("rmsMsg").textContent = "인증 학원 목록이 파일 내부에 영구 저장된 brain-reading-app.html을 다운로드했습니다.";
+    }
+
+    function getStorySentences(index) {
+      const title = STORY_TITLES[index] || `Story ${index + 1}`;
+      if (index === 0) {
+        return [
+          { en: "I have a family.", ko: "내게 가족이 있어요." },
+          { en: "My dad is kind.", ko: "우리 아빠는 친절해요." },
+          { en: "He is a teacher.", ko: "아빠는 선생님이에요." },
+          { en: "My mom cooks well.", ko: "우리 엄마는 요리를 잘해요." },
+          { en: "She makes good food.", ko: "엄마는 맛있는 음식을 만들어요." },
+          { en: "I have a sister.", ko: "내게 여동생이 있어요." },
+          { en: "She is very cute.", ko: "여동생은 아주 귀여워요." },
+          { en: "I love my family.", ko: "나는 내 가족을 사랑해요." },
+        ];
+      }
+      return Array.from({ length: 8 }, (_, i) => ({
+        en: `${title} sentence ${i + 1}.`,
+        ko: `${title} 관련 ${i + 1}번 문장입니다.`,
+      }));
+    }
+
+    function renderAuth() {
+      const key = String(state.activeKey || "").trim().toUpperCase();
+      const matched = state.academies.find((a) => a.key === key && a.activated);
+      document.getElementById("topAcademyBadge").textContent = matched ? matched.name : "미지정학원";
+      document.getElementById("topKeyBadge").textContent = key || "NO-KEY";
+      document.getElementById("authStatusPill").textContent = matched
+        ? `인증 완료 · ${matched.name}`
+        : "미인증 · 인증키 확인 필요";
+      document.getElementById("lockBanner").classList.toggle("hidden", Boolean(matched));
+    }
+
+    function renderFoldersAndStories() {
+      const grade = GRADES.find((g) => g.id === state.gradeId) || GRADES[0];
+      const groupGrades = GRADES.filter((g) => g.group === state.groupFilter);
+      document.getElementById("groupElemBtn").className =
+        state.groupFilter === "elementary"
+          ? "px-3 py-1.5 rounded-lg text-xs font-bold bg-cyan-400 text-slate-950"
+          : "px-3 py-1.5 rounded-lg text-xs font-bold text-indigo-100 hover:bg-white/10";
+      document.getElementById("groupMidBtn").className =
+        state.groupFilter === "middle"
+          ? "px-3 py-1.5 rounded-lg text-xs font-bold bg-cyan-400 text-slate-950"
+          : "px-3 py-1.5 rounded-lg text-xs font-bold text-indigo-100 hover:bg-white/10";
+
+      document.getElementById("heroGradeFolders").innerHTML = groupGrades.map((g) => `
+        <button type="button" onclick="changeGrade('${g.id}')" class="px-2.5 py-1 rounded-lg text-xs font-bold border ${
+          g.id === state.gradeId ? "bg-white text-slate-950 border-white" : "bg-white/10 text-white border-white/20"
+        }">📁 ${g.label}</button>
+      `).join("");
+
+      document.getElementById("folderTitle").textContent =
+        `📁 ${grade.label} 폴더 · ${state.groupFilter === "elementary" ? "초등" : "중등"} Reading 지문 목록 (총 50개 고유 스토리)`;
+      document.getElementById("activeStoryBadge").textContent =
+        `${grade.label} 폴더 · #${state.storyIndex + 1} ${STORY_TITLES[state.storyIndex]}`;
+
+      document.getElementById("gradeFolderTabs").innerHTML = GRADES.map((g) => `
+        <button type="button" onclick="changeGrade('${g.id}')" class="p-2.5 rounded-2xl border text-left ${
+          g.id === state.gradeId ? "border-indigo-500 bg-indigo-50 text-indigo-900" : "border-slate-200 bg-slate-50 text-slate-700"
+        }">
+          <div class="text-xs font-extrabold">📁 ${g.label}</div>
+          <div class="text-[11px] text-slate-500">50편 스토리</div>
+        </button>
+      `).join("");
+
+      document.getElementById("storyGrid").innerHTML = STORY_TITLES.map((title, idx) => `
+        <button type="button" onclick="selectStory(${idx})" class="px-3 py-2 rounded-xl text-xs font-semibold text-left border truncate ${
+          idx === state.storyIndex ? "bg-indigo-600 text-white border-indigo-600" : "bg-white text-slate-700 border-slate-200"
+        }">${idx + 1}. ${title}</button>
+      `).join("");
+    }
+
+    function renderStudy() {
+      const grade = GRADES.find((g) => g.id === state.gradeId) || GRADES[0];
+      const title = STORY_TITLES[state.storyIndex] || "My Family";
+      const sentences = getStorySentences(state.storyIndex);
+      const storyKey = `${state.gradeId}_${state.storyIndex}`;
+      const ans = state.answers[storyKey] || {};
+      const chk = state.checkedMap[storyKey] || {};
+      const score = sentences.reduce((acc, _, i) => acc + (chk[i] ? 1 : 0), 0);
+
+      document.getElementById("studyMeta").textContent = `${state.stageTab} Reading Passage · [${grade.label}] ${title}`;
+      document.getElementById("studyHeading").textContent = `${state.storyIndex + 1}. ${title}`;
+      document.getElementById("scoreText").textContent = `${score}/8`;
+
+      document.getElementById("stageTabs").innerHTML = ["A", "B", "C", "D", "E"].map((t) => `
+        <button type="button" onclick="setStage('${t}')" class="px-3.5 py-1.5 rounded-xl text-xs font-extrabold border ${
+          state.stageTab === t ? "bg-slate-900 text-white border-slate-900" : "bg-slate-100 text-slate-700 border-slate-200"
+        }">${t} 단계</button>
+      `).join("");
+
+      document.getElementById("stageContent").innerHTML = `
+        <div class="rounded-2xl bg-slate-50 border border-slate-200 p-4 space-y-1.5">
+          <p class="text-sm sm:text-base font-semibold text-slate-900">${sentences.map((s) => s.en).join(" ")}</p>
+          <p class="text-xs sm:text-sm text-slate-600">${sentences.map((s) => s.ko).join(" ")}</p>
+        </div>
+        ${sentences.map((s, idx) => `
+          <div class="rounded-2xl border border-slate-200 p-3 flex flex-col sm:flex-row sm:items-center gap-2.5">
+            <div class="sm:w-56 text-sm font-bold text-slate-900">${idx + 1}. ${s.en}</div>
+            <input value="${(ans[idx] || "").replace(/"/g, "&quot;")}" onchange="setAnswer(${idx}, this.value)" placeholder="${idx + 1}번 문장 의미 입력" class="flex-1 rounded-xl border border-slate-300 px-3 py-2 text-xs sm:text-sm" />
+            <button type="button" onclick="toggleCheck(${idx})" class="px-3 py-2 rounded-xl text-xs font-bold ${chk[idx] ? "bg-emerald-600 text-white" : "bg-slate-900 text-white"}">
+              ${chk[idx] ? "체크됨" : "체크"}
+            </button>
+          </div>
+        `).join("")}
+      `;
+    }
+
+    function renderRms() {
+      const lmsModal = document.getElementById("lmsModal");
+      if (lmsModal) {
+        lmsModal.classList.toggle("hidden", !state.showLmsModal);
+        lmsModal.style.display = state.showLmsModal ? "flex" : "none";
+      }
+      const rmsModal = document.getElementById("rmsModal");
+      if (rmsModal) {
+        rmsModal.classList.toggle("hidden", !state.showRmsModal);
+        rmsModal.style.display = state.showRmsModal ? "flex" : "none";
+      }
+      document.getElementById("adminLockBadge").textContent = state.adminUnlocked ? "해제됨" : "잠김";
+      document.getElementById("adminLockBadge").className = state.adminUnlocked
+        ? "text-xs font-bold px-2.5 py-0.5 rounded-full bg-emerald-100 text-emerald-700"
+        : "text-xs font-bold px-2.5 py-0.5 rounded-full bg-rose-100 text-rose-700";
+      document.getElementById("adminLockPanel").classList.toggle("hidden", state.adminUnlocked);
+      document.getElementById("adminToolsPanel").classList.toggle("hidden", !state.adminUnlocked);
+      document.getElementById("academyListPanel").classList.toggle("hidden", !state.adminUnlocked);
+
+      document.getElementById("lmsAcademy").textContent = state.academy;
+      document.getElementById("lmsStudent").textContent = state.studentName;
+      document.getElementById("lmsStory").textContent = `#${state.storyIndex + 1} ${STORY_TITLES[state.storyIndex]}`;
+      const chk = state.checkedMap[`${state.gradeId}_${state.storyIndex}`] || {};
+      const currentScore = Object.values(chk).filter(Boolean).length;
+      document.getElementById("lmsScore").textContent = `${currentScore} / 8`;
+
+      const reportTitleEl = document.getElementById("lmsReportTitle");
+      if (reportTitleEl) {
+        reportTitleEl.textContent = `${state.studentName} 학습 리포트`;
+      }
+      const reportMetaEl = document.getElementById("lmsReportMeta");
+      if (reportMetaEl) {
+        const nowStr = new Date().toLocaleDateString("ko-KR");
+        reportMetaEl.textContent = `학원명: ${state.academy} · 학습자: ${state.studentName} · 출력일: ${nowStr}`;
+      }
+
+      const historyBody = document.getElementById("lmsHistoryTableBody");
+      if (historyBody) {
+        const rows = Array.isArray(state.history) ? state.history.filter((h) => h.academy === state.academy) : [];
+        if (!rows.length) {
+          historyBody.innerHTML = `
+            <tr>
+              <td colspan="5" class="py-4 px-2.5 text-center text-slate-400">
+                아직 저장된 학습 이력이 없습니다. <strong>일괄 채점</strong> 또는 <strong>현재 점수 이력 저장</strong>을 눌러 기록하세요.
+              </td>
+            </tr>
+          `;
+        } else {
+          historyBody.innerHTML = rows.slice().reverse().map((h) => `
+            <tr>
+              <td class="py-2 px-2.5 text-slate-600 whitespace-nowrap">${h.date}</td>
+              <td class="py-2 px-2.5 font-bold text-slate-900 whitespace-nowrap">${h.student}</td>
+              <td class="py-2 px-2.5 text-slate-700">[${h.gradeLabel}] #${h.storyNum} ${h.storyTitle}</td>
+              <td class="py-2 px-2.5 text-indigo-700 font-semibold">${h.stage} 단계</td>
+              <td class="py-2 px-2.5 text-right font-extrabold text-emerald-700">${h.score} / 8</td>
+            </tr>
+          `).join("");
+        }
+      }
+
+      document.getElementById("academyList").innerHTML = state.adminUnlocked ? state.academies.map((a, i) => `
+        <div class="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div>
+            <div class="font-extrabold text-slate-900">${a.name}</div>
+            <div class="font-mono text-[11px] text-indigo-700">${a.key}</div>
+          </div>
+          <div class="flex items-center gap-1.5">
+            <button type="button" onclick="applyAcademyKey('${a.key.replace(/'/g, "\\'")}', '${a.name.replace(/'/g, "\\'")}')" class="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-bold">적용</button>
+            <button type="button" onclick="toggleAcademy(${i})" class="px-2.5 py-1 rounded-lg font-bold ${a.activated ? "bg-emerald-600 text-white" : "bg-slate-300 text-slate-700"}">${a.activated ? "활성" : "비활성"}</button>
+          </div>
+        </div>
+      `).join("") : "";
+    }
+
+    function renderAll() {
+      document.getElementById("academyInput").value = state.academy;
+      document.getElementById("studentInput").value = state.studentName;
+      document.getElementById("gradeSelect").value = state.gradeId;
+      document.getElementById("onlineUrlInput").value = state.onlineUrl;
+      renderAuth();
+      renderFoldersAndStories();
+      renderStudy();
+      renderRms();
+    }
+
+    function recordCurrentStudyHistory() {
+      const k = `${state.gradeId}_${state.storyIndex}`;
+      const chk = state.checkedMap[k] || {};
+      const score = Object.values(chk).filter(Boolean).length;
+      const grade = GRADES.find((g) => g.id === state.gradeId) || GRADES[0];
+      const now = new Date();
+      const dateStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")} ${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`;
+      if (!Array.isArray(state.history)) state.history = [];
+      state.history.push({
+        date: dateStr,
+        academy: state.academy,
+        student: state.studentName,
+        gradeLabel: grade.label,
+        storyNum: state.storyIndex + 1,
+        storyTitle: STORY_TITLES[state.storyIndex] || `Story ${state.storyIndex + 1}`,
+        stage: state.stageTab,
+        score,
+      });
+      saveState();
+      renderRms();
+    }
+
+    function printLmsPdfReport() {
+      renderRms();
+      const safeStudent = String(state.studentName || "학습자").trim().replace(/[\\/:*?"<>|]/g, "_");
+      const safeAcademy = String(state.academy || "학원").trim().replace(/[\\/:*?"<>|]/g, "_");
+      const dateStamp = new Date().toISOString().slice(0, 10);
+      const reportFileTitle = `${safeStudent}_${safeAcademy}_학습리포트_${dateStamp}`;
+
+      const printArea = document.getElementById("lmsPrintArea");
+      if (!printArea) return;
+
+      const reportHtml = `<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <title>${reportFileTitle}</title>
+  <style>
+    * { box-sizing: border-box; font-family: "Inter", -apple-system, BlinkMacSystemFont, "Malgun Gothic", sans-serif; }
+    body { margin: 0; padding: 28px; background: #ffffff; color: #0f172a; }
+    .no-print { display: none !important; }
+    table { width: 100%; border-collapse: collapse; margin-top: 12px; font-size: 12px; }
+    th, td { border-bottom: 1px solid #e2e8f0; padding: 8px 10px; text-align: left; }
+    th { background: #f8fafc; color: #475569; font-weight: 700; }
+    .text-right { text-align: right; }
+    .summary-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin: 16px 0; }
+    .summary-card { border: 1px solid #e2e8f0; border-radius: 10px; padding: 10px 12px; background: #f8fafc; }
+    .summary-label { font-size: 11px; color: #64748b; }
+    .summary-value { font-size: 14px; font-weight: 800; margin-top: 4px; color: #0f172a; }
+    h3 { margin: 4px 0; font-size: 20px; }
+    h4 { margin: 16px 0 8px; font-size: 14px; }
+    p { margin: 2px 0; font-size: 12px; color: #475569; }
+    @media print {
+      body { padding: 12px; }
+    }
+  </style>
+</head>
+<body>
+  <div style="border-bottom: 2px solid #0f172a; padding-bottom: 12px; margin-bottom: 14px;">
+    <div style="font-size: 11px; font-weight: 700; color: #047857; letter-spacing: 0.04em;">BRAIN READING AI PROGRAM · LMS REPORT</div>
+    <h3>${state.studentName} 학습 리포트</h3>
+    <p>학원명: ${state.academy} · 학습자: ${state.studentName} · 출력일: ${new Date().toLocaleDateString("ko-KR")}</p>
+  </div>
+  <div class="summary-grid">
+    <div class="summary-card">
+      <div class="summary-label">학원명</div>
+      <div class="summary-value">${state.academy}</div>
+    </div>
+    <div class="summary-card">
+      <div class="summary-label">학습자</div>
+      <div class="summary-value">${state.studentName}</div>
+    </div>
+    <div class="summary-card">
+      <div class="summary-label">현재 지문</div>
+      <div class="summary-value">#${state.storyIndex + 1} ${STORY_TITLES[state.storyIndex] || ""}</div>
+    </div>
+    <div class="summary-card">
+      <div class="summary-label">의미 체크</div>
+      <div class="summary-value">${document.getElementById("lmsScore")?.textContent || "0 / 8"}</div>
+    </div>
+  </div>
+  <h4>학습 이력</h4>
+  <table>
+    <thead>
+      <tr>
+        <th>일시</th>
+        <th>학습자</th>
+        <th>학년/지문</th>
+        <th>단계</th>
+        <th class="text-right">점수</th>
+      </tr>
+    </thead>
+    <tbody>
+      ${document.getElementById("lmsHistoryTableBody")?.innerHTML || ""}
+    </tbody>
+  </table>
+</body>
+</html>`;
+
+      // 1) 새 창으로 열어 인쇄/PDF 저장 (미리보기 샌드박스에서 가장 잘 동작)
+      try {
+        const win = window.open("", "_blank", "width=900,height=720");
+        if (win) {
+          win.document.open();
+          win.document.write(reportHtml);
+          win.document.close();
+          win.focus();
+          setTimeout(() => {
+            try { win.print(); } catch {}
+          }, 300);
+          return;
+        }
+      } catch {}
+
+      // 2) 팝업이 차단된 경우 숨김 iframe으로 인쇄
+      try {
+        const iframe = document.createElement("iframe");
+        iframe.style.position = "fixed";
+        iframe.style.right = "0";
+        iframe.style.bottom = "0";
+        iframe.style.width = "0";
+        iframe.style.height = "0";
+        iframe.style.border = "0";
+        document.body.appendChild(iframe);
+        const doc = iframe.contentWindow.document;
+        doc.open();
+        doc.write(reportHtml);
+        doc.close();
+        iframe.contentWindow.focus();
+        setTimeout(() => {
+          try { iframe.contentWindow.print(); } catch {}
+          setTimeout(() => iframe.remove(), 1000);
+        }, 300);
+        return;
+      } catch {}
+
+      // 3) 최후 폴백: HTML 리포트 파일 다운로드 (열어서 Ctrl+P -> PDF 저장)
+      const blob = new Blob([reportHtml], { type: "text/html;charset=utf-8" });
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = `${reportFileTitle}.html`;
+      a.click();
+    }
+
+    function importAcademiesJson(e) {
+      const file = e.target.files && e.target.files[0];
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = () => {
+        try {
+          const raw = JSON.parse(String(reader.result || "[]"));
+          const list = Array.isArray(raw) ? raw : (raw && Array.isArray(raw.academies) ? raw.academies : []);
+          if (list.length) {
+            state.academies = mergeList(state.academies, list);
+            saveState();
+            renderAll();
+          }
+        } catch {}
+      };
+      reader.readAsText(file);
+    }
+
+    function copyVaultShareLink() {
+      const encoded = encodeVault(state.academies);
+      const base = window.location.href.split("#")[0];
+      const url = `${base}${VAULT_HASH_PREFIX}${encoded}`;
+      try {
+        const ta = document.createElement("textarea");
+        ta.value = url;
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand("copy");
+        document.body.removeChild(ta);
+        document.getElementById("rmsMsg").textContent = "영구 링크(#vault=)를 복사했습니다.";
+      } catch {}
+    }
+
+    function openLmsModal() {
+      state.showLmsModal = true;
+      state.showRmsModal = false;
+      renderRms();
+    }
+
+    function closeLmsModal() {
+      state.showLmsModal = false;
+      renderRms();
+    }
+
+    function handleLmsBackdropClick(event) {
+      if (event && event.target === event.currentTarget) {
+        closeLmsModal();
+      }
+    }
+
+    function openRmsModal() {
+      state.showRmsModal = true;
+      state.showLmsModal = false;
+      renderRms();
+    }
+
+    function closeRmsModal() {
+      state.showRmsModal = false;
+      renderRms();
+    }
+
+    function handleRmsBackdropClick(event) {
+      if (event && event.target === event.currentTarget) {
+        closeRmsModal();
+      }
+    }
+
+    function unlockAdmin() {
+      const input = document.getElementById("adminPwInput");
+      const pw = input ? String(input.value || "").trim() : "";
+      if (pw === ADMIN_SECRET) {
+        state.adminUnlocked = true;
+        document.getElementById("rmsMsg").textContent = "관리자 인증이 완료되었습니다.";
+      } else {
+        state.adminUnlocked = false;
+        document.getElementById("rmsMsg").textContent = "비밀번호가 올바르지 않습니다.";
+      }
+      renderRms();
+    }
+
+    function lockAdmin() {
+      state.adminUnlocked = false;
+      const input = document.getElementById("adminPwInput");
+      if (input) input.value = "";
+      document.getElementById("rmsMsg").textContent = "관리자 모드가 다시 잠겼습니다.";
+      renderRms();
+    }
+
+    function issueKey(isManual) {
+      if (!state.adminUnlocked) return;
+      const nameInput = document.getElementById("newAcademyName");
+      const manualInput = document.getElementById("newManualKey");
+      const name = String(nameInput?.value || "").trim() || "새 인증학원";
+      let key = String(manualInput?.value || "").trim().toUpperCase();
+      if (!isManual || !key) {
+        const suffix = String(Math.floor(1000 + Math.random() * 9000));
+        key = `ACADEMY-KEY-${suffix}`;
+      }
+      state.academies = mergeList(state.academies, [{ name, key, activated: true }]);
+      state.academy = name;
+      state.activeKey = key;
+      document.getElementById("topKeyInput").value = key;
+      if (manualInput) manualInput.value = "";
+      saveState();
+      document.getElementById("rmsMsg").textContent = `${name} (${key}) 인증키를 발행하고 저장했습니다.`;
+      renderAll();
+    }
+
+    function applyAcademyKey(key, name) {
+      const normalized = String(key || "").trim().toUpperCase();
+      const found = state.academies.find((a) => a.key === normalized);
+      if (found) {
+        found.activated = true;
+        state.activeKey = found.key;
+        state.academy = name || found.name;
+        document.getElementById("topKeyInput").value = found.key;
+        saveState();
+        document.getElementById("rmsMsg").textContent = `${state.academy} 인증키가 적용되었습니다.`;
+        renderAll();
+      }
+    }
+
+    function toggleAcademy(index) {
+      if (!state.adminUnlocked) return;
+      const item = state.academies[index];
+      if (!item) return;
+      item.activated = !item.activated;
+      saveState();
+      renderAll();
+    }
+
+    function verifyTopKey() {
+      const input = document.getElementById("topKeyInput");
+      const key = String(input?.value || "").trim().toUpperCase();
+      const matched = state.academies.find((a) => a.key === key && a.activated);
+      if (matched) {
+        state.activeKey = matched.key;
+        state.academy = matched.name;
+        saveState();
+        renderAll();
+      } else {
+        document.getElementById("authStatusPill").textContent = "미인증 · 등록된 인증키를 확인하세요";
+      }
+    }
+
+    function updateProfile() {
+      state.academy = String(document.getElementById("academyInput")?.value || "").trim() || state.academy;
+      state.studentName = String(document.getElementById("studentInput")?.value || "").trim() || "학습자";
+      saveState();
+      renderRms();
+    }
+
+    function changeGrade(gradeId) {
+      if (GRADES.some((g) => g.id === gradeId)) {
+        state.gradeId = gradeId;
+        saveState();
+        renderAll();
+      }
+    }
+
+    function setGroup(group) {
+      state.groupFilter = group === "middle" ? "middle" : "elementary";
+      const firstGrade = GRADES.find((g) => g.group === state.groupFilter);
+      if (firstGrade) state.gradeId = firstGrade.id;
+      saveState();
+      renderFoldersAndStories();
+    }
+
+    function selectStory(index) {
+      state.storyIndex = Math.max(0, Math.min(STORY_TITLES.length - 1, Number(index) || 0));
+      saveState();
+      renderFoldersAndStories();
+      renderStudy();
+      renderRms();
+    }
+
+    function setStage(stage) {
+      state.stageTab = stage;
+      saveState();
+      renderStudy();
+    }
+
+    function setAnswer(index, value) {
+      const key = `${state.gradeId}_${state.storyIndex}`;
+      if (!state.answers[key]) state.answers[key] = {};
+      state.answers[key][index] = value;
+      saveState();
+    }
+
+    function toggleCheck(index) {
+      const key = `${state.gradeId}_${state.storyIndex}`;
+      if (!state.checkedMap[key]) state.checkedMap[key] = {};
+      state.checkedMap[key][index] = !state.checkedMap[key][index];
+      saveState();
+      renderStudy();
+      renderRms();
+    }
+
+    function gradeAllSentences() {
+      const key = `${state.gradeId}_${state.storyIndex}`;
+      const sentences = getStorySentences(state.storyIndex);
+      const checked = {};
+      sentences.forEach((_, idx) => { checked[idx] = true; });
+      state.checkedMap[key] = checked;
+      recordCurrentStudyHistory();
+      renderStudy();
+    }
+
+    function speakAll() {
+      try {
+        if (!("speechSynthesis" in window)) return;
+        window.speechSynthesis.cancel();
+        const text = getStorySentences(state.storyIndex).map((s) => s.en).join(" ");
+        const utter = new SpeechSynthesisUtterance(text);
+        utter.lang = "en-US";
+        window.speechSynthesis.speak(utter);
+      } catch {}
+    }
+
+    function stopSpeak() {
+      try {
+        if ("speechSynthesis" in window) window.speechSynthesis.cancel();
+      } catch {}
+    }
+
+    function openOnlineLearning() {
+      const url = String(document.getElementById("onlineUrlInput")?.value || "").trim();
+      state.onlineUrl = url;
+      saveState();
+      if (url && /^https?:\/\//i.test(url)) {
+        window.open(url, "_blank", "noopener,noreferrer");
+      }
+    }
+
+    function exportAcademiesJson() {
+      const data = JSON.stringify(state.academies, null, 2);
+      const blob = new Blob([data], { type: "application/json;charset=utf-8" });
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = "brain-reading-academies.json";
+      a.click();
+    }
+
+    window.addEventListener("DOMContentLoaded", () => {
+      loadState();
+      state.showLmsModal = false;
+      state.showRmsModal = true;
+      document.getElementById("topKeyInput").value = state.activeKey;
+      saveState();
+      renderAll();
+    });
+  </script>
+
+</body></html>
